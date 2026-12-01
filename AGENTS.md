@@ -41,8 +41,7 @@ CLI tool that syncs transactions from FamZoo prepaid cards to YNAB (You Need A B
 | `famzoo.py` | FamZoo web scraper (Playwright headless Chromium, CSV download) |
 | `ynab.py` | YNAB API client (REST, creates transactions) |
 | `tracker.py` | Dedup tracker using `.famzoo_sync_state.json` (fixed floor date, transaction IDs) |
-| `config.py` | Loads config from macOS Keychain + `.env` |
-| `keychain.py` | macOS Keychain helper (`security find-generic-password`) |
+| `config.py` | Loads config from env + `.env` |
 | `payee.py` | Payee name normalization and transfer detection |
 | `famzoo-sync.sh` | Shell wrapper: activates venv, runs CLI, sends notification via macOS Shortcuts |
 
@@ -55,7 +54,7 @@ CLI tool that syncs transactions from FamZoo prepaid cards to YNAB (You Need A B
 
 ## Secrets
 
-Secrets are stored in `~/.secrets.env` (sourced by `famzoo-sync.sh` before running Python):
+Secrets are stored in `~/.secrets-macbook-pro.env` (chezmoi), legacy fallback `~/.secrets.env` (sourced by `famzoo-sync.sh` before running Python):
 
 | secrets.env Key | App Env Var |
 |-----------------|-------------|
@@ -89,7 +88,7 @@ The Shortcut file (`FamZoo Notification.shortcut`) is checked into the repo. To 
 
 - No hardcoded user paths (`/Users/[name]/`) - use `~/` or `${HOME}`
 - No personal email addresses in tracked files (allowed: `@example.com`, `@anthropic.com`, `@noreply`)
-- No API keys or secrets in code - use environment variables or macOS Keychain
+- No API keys or secrets in code - use environment variables
 - No phone numbers or PII in examples - use generic placeholders
 
 ## Development Setup
@@ -109,7 +108,7 @@ playwright install chromium
 cp .env.example .env
 # Edit .env with YNAB budget/account IDs (non-secret config)
 
-# Ensure secrets are in ~/.secrets.env
+# Ensure secrets are in ~/.secrets-macbook-pro.env (legacy fallback: ~/.secrets.env)
 # Required entries:
 #   export FAMZOO_PASSWORD="your_password"
 #   export YNAB_API_KEY="your_ynab_token"
@@ -121,30 +120,7 @@ cp .env.example .env
 - The `.env` file is gitignored; use `.env.example` as a template
 - Virtual environments (`venv/`, `.venv/`) are gitignored
 - Playwright requires `playwright install chromium` after fresh venv setup
-## Claude Code GitHub Actions
 
-This repo uses Claude Code GitHub Actions for PR automation:
+## Clawpatch
 
-- **`claude-code-review.yml`** - Auto-reviews PRs when marked "Ready for review" (draft → ready triggers review)
-- **`claude.yml`** - Responds to `@claude` mentions in PR/issue comments for manual reviews
-
-**Workflow:** Open PRs as draft → push commits → mark "Ready for review" to trigger auto-review. Use `@claude` in comments for follow-up reviews.
-
-## Clawpatch Code Review
-
-This repo uses [Clawpatch](https://clawpatch.ai) for local automated code review. Keep `.clawpatch/` ignored; it is generated runtime state containing features, findings, reports, runs, and patch attempts.
-
-Standard workflow:
-
-```bash
-clawpatch doctor
-clawpatch init          # first time only
-clawpatch map
-clawpatch review --limit 10
-clawpatch report --output .clawpatch/reports/summary.md
-clawpatch show --finding <id>
-clawpatch fix --finding <id>
-clawpatch revalidate --finding <id>
-```
-
-If this repo needs hand-authored feature coverage, keep those curated definitions in `tools/clawpatch/features/` and sync/copy them into `.clawpatch/features/` before review. Do not commit `.clawpatch/` generated state.
+Clawpatch: state in `.clawpatch/` (gitignored, never commit); curated features in `tools/clawpatch/features/`. Workflow: the shipyard-clawpatch skill.

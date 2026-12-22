@@ -97,6 +97,38 @@ def cli(ctx, env_file):
 
 
 @cli.command()
+@click.argument("csv_file", type=click.Path(exists=True, dir_okay=False))
+def audit_export(csv_file):
+    """Count ambiguous legacy identities in a local CSV, without syncing."""
+    try:
+        count = FamZooScraper.count_export_collisions(csv_file)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Potential legacy identity collisions: {count}")
+    if count:
+        raise click.exceptions.Exit(1)
+
+
+@cli.command()
+@click.option("--budget-id", required=True, help="Verified owner of the existing tracker state.")
+@click.option("--account-id", required=True, help="Verified account of the existing tracker state.")
+@click.pass_context
+def bind_destination(ctx, budget_id, account_id):
+    """Bind the existing local tracker to an explicitly verified destination."""
+    try:
+        config = Config.from_env(ctx.obj["env_file"])
+        if (budget_id, account_id) != (config.ynab_budget_id, config.ynab_account_id):
+            raise ValueError("Verified destination does not match the current configuration")
+        tracker = TransactionTracker()
+        if not tracker.state_file.is_file():
+            raise ValueError("No existing sync state to bind")
+        tracker.bind_destination(budget_id, account_id)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("Local sync state is bound to the verified destination.")
+
+
+@cli.command()
 @click.option("--dry-run", is_flag=True, help="Show what would be synced without making changes")
 @click.option("--max-pages", default=5, help="Maximum number of transaction pages to fetch")
 @click.option("--force", is_flag=True, help="Sync all transactions, ignoring tracking state")
@@ -111,6 +143,7 @@ def sync(ctx, dry_run, max_pages, force, since):
 
         # Initialize tracker
         tracker = TransactionTracker(read_only=dry_run)
+        tracker.check_destination(config.ynab_budget_id, config.ynab_account_id)
 
         if not force:
             sync_info = tracker.get_last_sync_info()
@@ -268,6 +301,7 @@ def status(ctx):
 
         # Show tracker status
         tracker = TransactionTracker()
+        tracker.check_destination(config.ynab_budget_id, config.ynab_account_id)
         sync_info = tracker.get_last_sync_info()
 
         click.echo("\n=== Sync Status ===")
@@ -373,6 +407,7 @@ def skip(ctx):
     try:
         config = Config.from_env(ctx.obj["env_file"])
         tracker = TransactionTracker()
+        tracker.check_destination(config.ynab_budget_id, config.ynab_account_id)
 
         # Use the fixed floor date
         since_date = tracker.get_first_sync_date()

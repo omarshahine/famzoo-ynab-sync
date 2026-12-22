@@ -2,9 +2,12 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+from click.testing import CliRunner
 
 from famzoo import FamZooScraper
+from main import cli
 
 
 class ExportInputTests(unittest.TestCase):
@@ -29,6 +32,19 @@ class ExportInputTests(unittest.TestCase):
                 self.csv.write_text(contents)
                 with self.assertRaisesRegex(ValueError, "FamZoo CSV"):
                     self.scraper._parse_csv_file(str(self.csv))
+
+    def test_export_audit_reports_collisions_without_changing_import(self):
+        self.csv.write_text("Transaction Date,Description,Memo,Amount\n"
+                            "11/20/2026 08:00:00 AM,PRIVATE,first,-2\n"
+                            "11/20/2026 04:00:00 PM,PRIVATE,second,-2\n")
+        before = self.csv.read_bytes()
+        with patch("main.fetch_transactions", side_effect=AssertionError("network")), \
+             patch("main.YNABClient", side_effect=AssertionError("network")):
+            result = CliRunner().invoke(cli, ["audit-export", str(self.csv)])
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertEqual(result.output, "Potential legacy identity collisions: 1\n")
+        self.assertEqual(self.csv.read_bytes(), before)
+        self.assertEqual(len(self.scraper._parse_csv_file(str(self.csv))), 1)
 
     def test_missing_go_control_never_downloads(self):
         self.scraper._session_id = "stub"

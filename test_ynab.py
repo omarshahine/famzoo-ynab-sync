@@ -4,6 +4,12 @@ Run with:  python -m unittest test_ynab
 No test talks to YNAB: the client's HTTP methods are replaced with fakes.
 """
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from click.testing import CliRunner
+
+from main import cli
 from datetime import datetime
 
 from famzoo import FamZooTransaction
@@ -137,6 +143,39 @@ class TransferLinkTests(unittest.TestCase):
         self.assertEqual(client.sync_famzoo_transactions([fz(20, 2000.0, DEPOSIT)]), (0, 0, 1))
         self.assertEqual(client.patched, [{"id": "bank", "cleared": "cleared"}])
         self.assertTrue(client.last_plan.links[0].untagged)
+
+    def test_cli_keeps_a_full_memo_claim_across_runs(self):
+        for memo in ("x" * 195, "taggable"):
+            with self.subTest(memo=memo), CliRunner().isolated_filesystem():
+                row = existing("bank", 19, 2000.0, memo=memo, cleared="reconciled")
+                clients = []
+
+                def make_client(**kwargs):
+                    client = FakeClient([row])
+                    client.untagged_transfer_claims = kwargs.get("untagged_transfer_claims", {})
+                    client.test_connection = lambda: True
+                    clients.append(client)
+                    return client
+
+                config = SimpleNamespace(famzoo_account_names=["test-card"], ynab_api_token="stub",
+                                         ynab_budget_id="budget", ynab_account_id=FAMZOO,
+                                         ynab_transfer_account_id=CHECKING)
+                first, second = fz(20, 2000.0, DEPOSIT), fz(21, 2000.0, DEPOSIT)
+                with patch("main.Config.from_env", return_value=config), \
+                     patch("main.fetch_transactions", side_effect=[([first], []), ([first, second], [])]), \
+                     patch("main.YNABClient", side_effect=make_client):
+                    for _ in range(2):
+                        result = CliRunner().invoke(cli, ["sync"])
+                        self.assertEqual(result.exit_code, 0, result.output)
+
+                self.assertEqual(clients[0].created, [])
+                self.assertEqual([t.date for t in clients[1].created], ["2026-11-21"])
+                self.assertEqual(clients[1].patched, [])
+                self.assertEqual(row["cleared"], "reconciled")
+                if len(memo) == 195:
+                    self.assertEqual(row["memo"], memo)
+                else:
+                    self.assertTrue(row["memo"].startswith(memo + " [FZYN:"))
 
     def test_second_transfer_without_bank_row_is_created_not_overmatched(self):
         client = FakeClient([existing("b1", 3, 500.0)])

@@ -1,6 +1,8 @@
 """Transaction tracking to prevent duplicate imports."""
 
 import json
+import os
+import tempfile
 import re
 from collections import Counter
 from dataclasses import dataclass, asdict, field
@@ -82,22 +84,32 @@ class TransactionTracker:
 
     def _load_state(self) -> SyncState:
         """Load state from file."""
-        if not self.state_file.exists():
-            return SyncState.empty()
-
         try:
             with open(self.state_file, "r") as f:
                 data = json.load(f)
-                return SyncState.from_dict(data)
-        except (json.JSONDecodeError, IOError):
+        except FileNotFoundError:
             return SyncState.empty()
+        except (ValueError, OSError) as exc:
+            raise ValueError("Cannot read sync state; restore a valid backup before syncing") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("imported_transaction_ids"), list):
+            raise ValueError("Invalid sync state; restore a valid backup before syncing")
+        return SyncState.from_dict(data)
 
     def _save_state(self):
-        """Save state to file unless this run is a preview."""
+        """Save state atomically unless this run is a preview."""
         if self.read_only:
             return
-        with open(self.state_file, "w") as f:
-            json.dump(self.state.to_dict(), f, indent=2)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.state_file.parent, delete=False) as f:
+                tmp_path = Path(f.name)
+                json.dump(self.state.to_dict(), f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.state_file)
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     def is_imported(self, transaction: FamZooTransaction) -> bool:
         """Check if a transaction has already been imported."""

@@ -5,6 +5,7 @@ import os
 import re
 import time
 import hashlib
+import math
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
@@ -196,10 +197,11 @@ class FamZooScraper:
 
             # Click GO to apply filters
             go_button = self._page.query_selector("button.fzbutton:has-text('GO'), a[href*='P17_GO']")
-            if go_button:
-                go_button.click()
-                self._page.wait_for_load_state("networkidle")
-                time.sleep(1)
+            if go_button is None:
+                raise ValueError("Could not apply FamZoo transaction filters; no export was read")
+            go_button.click()
+            self._page.wait_for_load_state("networkidle")
+            time.sleep(1)
 
             # Download CSV using the actions menu
             transactions = self._download_and_parse_csv()
@@ -222,78 +224,64 @@ class FamZooScraper:
 
     def _download_and_parse_csv(self) -> list[FamZooTransaction]:
         """Click 'Download Spreadsheet' link and parse the results."""
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as tmp:
-            tmp_path = tmp.name
-
-        # Set up download handler and click the Download Spreadsheet link
-        with self._page.expect_download(timeout=30000) as download_info:
-            download_link = self._page.query_selector("a:has-text('Download Spreadsheet')")
-            if download_link:
+        with tempfile.TemporaryDirectory() as temp:
+            tmp_path = os.path.join(temp, "transactions.csv")
+            with self._page.expect_download(timeout=30000) as download_info:
+                download_link = self._page.query_selector("a:has-text('Download Spreadsheet')")
+                if download_link is None:
+                    raise ValueError("Could not find FamZoo spreadsheet download")
                 download_link.click()
-            else:
-                raise Exception("Could not find 'Download Spreadsheet' link")
-
-        download = download_info.value
-        download.save_as(tmp_path)
-
-        # Parse the downloaded file
-        transactions = self._parse_csv_file(tmp_path)
-
-        # Clean up temp file
-        os.unlink(tmp_path)
-
-        return transactions
+            download_info.value.save_as(tmp_path)
+            return self._parse_csv_file(tmp_path)
 
     def _parse_csv_file(self, csv_path: str) -> list[FamZooTransaction]:
         """Parse transactions from a CSV file."""
         transactions = []
         seen_ids = set()
 
-        with open(csv_path, 'r', encoding='utf-8') as f:
-            reader = csv.DictReader(f)
-
-            for row in reader:
-                try:
-                    transaction = self._parse_csv_row(row)
+        required = {"Transaction Date", "Description", "Amount"}
+        with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f, strict=True)
+            try:
+                if not required.issubset(reader.fieldnames or []):
+                    raise ValueError("FamZoo CSV is missing required transaction columns")
+                for row in reader:
+                    if None in row:
+                        raise ValueError(f"Invalid FamZoo CSV row {reader.line_num}")
+                    try:
+                        transaction = self._parse_csv_row(row)
+                    except ValueError as exc:
+                        raise ValueError(f"Invalid FamZoo CSV row {reader.line_num}") from exc
                     if transaction and transaction.transaction_id not in seen_ids:
                         transactions.append(transaction)
                         seen_ids.add(transaction.transaction_id)
-                except Exception:
-                    continue
+            except csv.Error as exc:
+                raise ValueError(f"Invalid FamZoo CSV near row {reader.line_num}") from exc
 
         return transactions
 
     def _parse_csv_row(self, row: dict) -> Optional[FamZooTransaction]:
-        """Parse a single CSV row into a transaction."""
-        # FamZoo CSV columns: Transaction Date, Description, Memo, Amount
-        date_str = row.get('Transaction Date', '').strip()
-        description = row.get('Description', '').strip()
-        memo = row.get('Memo', '').strip()
-        amount_str = row.get('Amount', '').strip()
+        """Parse a transaction or skip an explicitly excluded row."""
+        date_str = (row.get("Transaction Date") or "").strip()
+        description = (row.get("Description") or "").strip()
+        memo = (row.get("Memo") or "").strip()
+        amount_str = (row.get("Amount") or "").strip()
 
-        if not date_str or not amount_str:
-            return None
+        if not (date_str and description and amount_str):
+            raise ValueError("Missing transaction fields")
 
-        # Parse date - FamZoo format: "MM/DD/YYYY HH:MM:SS AM/PM"
-        try:
-            # Try with time first, then without
-            for fmt in ["%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y"]:
-                try:
-                    date = datetime.strptime(date_str, fmt)
-                    break
-                except ValueError:
-                    continue
-            else:
-                return None
-        except Exception:
-            return None
+        for fmt in ("%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y"):
+            try:
+                date = datetime.strptime(date_str, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            raise ValueError("Invalid transaction date")
 
-        # Parse amount - FamZoo format: "$X.XX" or "-$X.XX" or just "X.XX"
-        try:
-            clean_amount = re.sub(r'[,$]', '', amount_str)
-            amount = float(clean_amount)
-        except ValueError:
-            return None
+        amount = float(re.sub(r'[,$]', '', amount_str))
+        if not math.isfinite(amount):
+            raise ValueError("Invalid transaction amount")
 
         # Skip zero amounts (pending transactions)
         if amount == 0:

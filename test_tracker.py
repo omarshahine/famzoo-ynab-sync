@@ -5,6 +5,8 @@ Run with:  python -m unittest test_tracker
 import os
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 from datetime import datetime
 
 from famzoo import FamZooTransaction
@@ -22,6 +24,25 @@ class SettledRedescriptionTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = os.path.join(directory.name, "state.json")
         self.tracker = TransactionTracker(self.path)
+
+    def test_corrupt_state_does_not_silently_reset(self):
+        path = Path(self.path)
+        for corrupted in ("{", "[]", "{}"):
+            with self.subTest(corrupted=corrupted):
+                path.write_text(corrupted)
+                with self.assertRaisesRegex(ValueError, "sync state"):
+                    TransactionTracker(self.path)
+                self.assertEqual(path.read_text(), corrupted)
+
+    def test_failed_replace_preserves_previous_state(self):
+        path = Path(self.path)
+        self.tracker.mark_imported([tx("before", "TEST STORE")])
+        before = path.read_bytes()
+        with patch("tracker.os.replace", side_effect=OSError("stub failure")):
+            with self.assertRaises(OSError):
+                self.tracker.mark_imported([tx("after", "NEXT STORE")])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_pending_then_settled_description_is_imported_once(self):
         pending = tx("p", "PHARMACY SEATTLE USA")

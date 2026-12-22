@@ -80,6 +80,7 @@ class TransactionTracker:
     def __init__(self, state_file: Optional[str] = None, *, read_only: bool = False):
         self.state_file = Path(state_file or self.DEFAULT_STATE_FILE)
         self.read_only = read_only
+        self.settlement_holds = set()
         self.state = self._load_state()
 
     def _load_state(self) -> SyncState:
@@ -137,6 +138,7 @@ class TransactionTracker:
         imported = Counter(self.state.imported_settle_keys)
         known = Counter(settle_key(tx) for tx in transactions if self.is_imported(tx))
         unseen = Counter(settle_key(tx) for tx in transactions if not self.is_imported(tx))
+        self.settlement_holds.clear()
         new, resettled = [], []
         for tx in transactions:
             if self.is_imported(tx):
@@ -147,7 +149,8 @@ class TransactionTracker:
                 # A settled replacement and a new purchase share this signature.
                 # Importing all duplicates a purchase; picking one arbitrarily
                 # could attach the wrong date or memo to the new entry.
-                raise ValueError("Ambiguous settled purchases; no transactions imported")
+                self.settlement_holds.add(tx.transaction_id)
+                continue
             (resettled if remaining else new).append(tx)
         return new, resettled
 

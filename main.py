@@ -44,6 +44,11 @@ def print_status(message: str, status: str = "info"):
     click.secho(f"[{status.upper()}] {message}", fg=colors.get(status, "white"))
 
 
+def require_no_settlement_holds(tracker):
+    if tracker.settlement_holds:
+        raise ValueError(f"Held {len(tracker.settlement_holds)} ambiguous settled purchases for review")
+
+
 def fetch_transactions(config, since_date=None, max_pages=5):
     """Log in once per configured card and merge their transactions.
 
@@ -151,11 +156,11 @@ def sync(ctx, dry_run, max_pages, force, since):
         print_status(f"Found {len(transactions)} transactions in FamZoo", "info")
 
         # Filter out already imported transactions
+        new_transactions, resettled = tracker.split_new_transactions(transactions)
         if force:
-            new_transactions = transactions
-            print_status("Force mode: syncing all transactions", "warning")
+            new_transactions = [tx for tx in transactions if tx.transaction_id not in tracker.settlement_holds]
+            print_status("Force mode: replaying transactions outside settlement review", "warning")
         else:
-            new_transactions, resettled = tracker.split_new_transactions(transactions)
             if resettled:
                 print_status(f"Skipped {len(resettled)} charges re-described by FamZoo when they settled "
                              "(already imported while pending)", "info")
@@ -163,6 +168,7 @@ def sync(ctx, dry_run, max_pages, force, since):
                     tracker.mark_imported(resettled, resettled=True)
 
         if not new_transactions:
+            require_no_settlement_holds(tracker)
             print_status("No new transactions to sync.", "success")
             return
 
@@ -209,6 +215,7 @@ def sync(ctx, dry_run, max_pages, force, since):
                                  "its link would be saved in local sync state", "warning")
             print_status(f"Would create {len(plan.to_create) if plan else 0} transactions", "info")
             print_status("Dry run mode - no changes made", "warning")
+            require_no_settlement_holds(tracker)
             return
 
         # Sync transactions
@@ -233,6 +240,7 @@ def sync(ctx, dry_run, max_pages, force, since):
             print_status(f"Skipped {duplicates} duplicate transactions", "info")
         if internal:
             print_status(f"Skipped {internal} transfers between synced cards", "info")
+        require_no_settlement_holds(tracker)
 
     except ValueError as e:
         print_status(str(e), "error")
@@ -380,6 +388,7 @@ def skip(ctx):
             return
 
         new_transactions = tracker.filter_new_transactions(transactions)
+        require_no_settlement_holds(tracker)
 
         if not new_transactions:
             print_status("No new transactions to skip.", "success")

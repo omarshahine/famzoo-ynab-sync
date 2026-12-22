@@ -59,14 +59,15 @@ class SettledRedescriptionTests(unittest.TestCase):
         new, resettled = self.tracker.split_new_transactions([first, second])
         self.assertEqual(([t.transaction_id for t in new], resettled), (["b"], []))
 
-    def test_ambiguous_settled_replacement_and_new_purchase_fail_closed(self):
+    def test_ambiguous_settled_replacement_and_new_purchase_are_held(self):
         pending = tx("a", "STORE SEATTLE USA")
         self.tracker.mark_imported([pending])
         replacement = tx("b", "STORE SEATTLE WA")
         distinct = tx("c", "STORE SEATTLE WA")
-        for rows in ([replacement, distinct], [distinct, replacement]):
-            with self.assertRaisesRegex(ValueError, "Ambiguous settled purchases"):
-                self.tracker.split_new_transactions(rows)
+        unrelated = tx("d", "OTHER STORE")
+        for rows in ([replacement, distinct, unrelated], [distinct, replacement, unrelated]):
+            self.assertEqual(self.tracker.split_new_transactions(rows), ([unrelated], []))
+            self.assertEqual(self.tracker.settlement_holds, {"b", "c"})
         self.assertEqual(self.tracker.state.imported_transaction_ids, ["a"])
 
     def test_replayed_ids_do_not_inflate_counts(self):

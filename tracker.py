@@ -75,8 +75,9 @@ class TransactionTracker:
     DEFAULT_STATE_FILE = ".famzoo_sync_state.json"
     MAX_TRACKED_IDS = 1000  # Keep last N transaction IDs to prevent file bloat
 
-    def __init__(self, state_file: Optional[str] = None):
+    def __init__(self, state_file: Optional[str] = None, *, read_only: bool = False):
         self.state_file = Path(state_file or self.DEFAULT_STATE_FILE)
+        self.read_only = read_only
         self.state = self._load_state()
 
     def _load_state(self) -> SyncState:
@@ -92,6 +93,8 @@ class TransactionTracker:
             return SyncState.empty()
 
     def _save_state(self):
+        if self.read_only:
+            return
         """Save state to file."""
         with open(self.state_file, "w") as f:
             json.dump(self.state.to_dict(), f, indent=2)

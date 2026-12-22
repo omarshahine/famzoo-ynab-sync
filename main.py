@@ -105,7 +105,7 @@ def sync(ctx, dry_run, max_pages, force, since):
         config = Config.from_env(ctx.obj["env_file"])
 
         # Initialize tracker
-        tracker = TransactionTracker()
+        tracker = TransactionTracker(read_only=dry_run)
 
         if not force:
             sync_info = tracker.get_last_sync_info()

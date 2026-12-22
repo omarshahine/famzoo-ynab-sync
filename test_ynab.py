@@ -4,6 +4,7 @@ Run with:  python -m unittest test_ynab
 No test talks to YNAB: the client's HTTP methods are replaced with fakes.
 """
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -143,6 +144,26 @@ class TransferLinkTests(unittest.TestCase):
         self.assertEqual(client.sync_famzoo_transactions([fz(20, 2000.0, DEPOSIT)]), (0, 0, 1))
         self.assertEqual(client.patched, [{"id": "bank", "cleared": "cleared"}])
         self.assertTrue(client.last_plan.links[0].untagged)
+
+    def test_cli_preview_does_not_create_or_rewrite_state(self):
+        config = SimpleNamespace(famzoo_account_names=["test-card"], ynab_api_token="stub",
+                                 ynab_budget_id="budget", ynab_account_id=FAMZOO,
+                                 ynab_transfer_account_id=CHECKING)
+        client = FakeClient([])
+        client.test_connection = lambda: True
+        with CliRunner().isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions", return_value=([fz(20, 2000.0, DEPOSIT)], [])), \
+             patch("main.YNABClient", return_value=client):
+            path = Path(".famzoo_sync_state.json")
+            result = CliRunner().invoke(cli, ["sync", "--dry-run"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertFalse(path.exists())
+            path.write_text('{"imported_transaction_ids": []}\n')
+            before = path.read_bytes()
+            result = CliRunner().invoke(cli, ["sync", "--dry-run"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual((client.created, client.patched), ([], []))
 
     def test_cli_keeps_a_full_memo_claim_across_runs(self):
         for memo in ("x" * 195, "taggable"):

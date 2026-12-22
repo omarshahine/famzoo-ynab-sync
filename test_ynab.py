@@ -149,7 +149,8 @@ class TransferLinkTests(unittest.TestCase):
         config = SimpleNamespace(famzoo_account_names=["test-card"], ynab_api_token="stub",
                                  ynab_budget_id="budget", ynab_account_id=FAMZOO,
                                  ynab_transfer_account_id=CHECKING)
-        client = FakeClient([])
+        row = existing("bank", 19, 2000.0, cleared="uncleared")
+        client = FakeClient([row])
         client.test_connection = lambda: True
         with CliRunner().isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
              patch("main.fetch_transactions", return_value=([fz(20, 2000.0, DEPOSIT)], [])), \
@@ -157,6 +158,7 @@ class TransferLinkTests(unittest.TestCase):
             path = Path(".famzoo_sync_state.json")
             result = CliRunner().invoke(cli, ["sync", "--dry-run"])
             self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("Would link", result.output)
             self.assertFalse(path.exists())
             path.write_text('{"imported_transaction_ids": []}\n')
             before = path.read_bytes()
@@ -164,6 +166,7 @@ class TransferLinkTests(unittest.TestCase):
             self.assertEqual(result.exit_code, 0, result.output)
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual((client.created, client.patched), ([], []))
+            self.assertEqual((row["cleared"], row["memo"]), ("uncleared", None))
 
     def test_cli_keeps_a_full_memo_claim_across_runs(self):
         for memo in ("x" * 195, "taggable"):
@@ -208,6 +211,13 @@ class TransferLinkTests(unittest.TestCase):
         self.assertEqual(client.sync_famzoo_transactions([fz(5, 500.0, "Direct Deposit: SCHWAB BANK ")]),
                          (1, 0, 0))
         self.assertEqual(client.patched, [])
+
+    def test_window_boundary(self):
+        for day, expected in ((15, (0, 0, 1)), (14, (1, 0, 0)),
+                              (25, (0, 0, 1)), (26, (1, 0, 0))):
+            with self.subTest(day=day):
+                client = FakeClient([existing("bank", day, 2000.0)])
+                self.assertEqual(client.sync_famzoo_transactions([fz(20, 2000.0, DEPOSIT)]), expected)
 
     def test_rows_outside_window_other_accounts_or_other_amounts_are_ignored(self):
         rows = [existing("old", 13, 2000.0), existing("savings", 19, 2000.0, transfer_account=OTHER),

@@ -277,7 +277,7 @@ class TransferLink:
     def untagged(self) -> bool:
         """True when the memo is too full to hold the link tag (the row is still claimed)."""
         memo = self.existing.get("memo") or ""
-        return bool(memo) and self.new.import_id not in memo and len(memo) + 2 + len(self.new.import_id) + 2 > MEMO_LIMIT
+        return bool(memo) and self.new.import_id not in memo and len(memo) + 1 + len(f"[{self.new.import_id}]") > MEMO_LIMIT
 
 
 @dataclass

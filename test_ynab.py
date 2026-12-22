@@ -14,7 +14,7 @@ from main import cli
 from datetime import datetime
 
 from famzoo import FamZooTransaction
-from ynab import YNABClient, plan_transfer_links
+from ynab import MEMO_LIMIT, YNABClient, plan_transfer_links
 
 CHECKING = "acct-checking"
 FAMZOO = "acct-famzoo"
@@ -137,6 +137,17 @@ class TransferLinkTests(unittest.TestCase):
         client = FakeClient([existing("bank", 19, 2000.0, memo="Holiday money")])
         client.sync_famzoo_transactions([fz(20, 2000.0, DEPOSIT)])
         self.assertTrue(client.patched[0]["memo"].startswith("Holiday money [FZYN:20261120:"))
+
+    def test_tag_exactly_fits_memo_limit(self):
+        row = existing("bank", 19, 2000.0)
+        client = FakeClient([row])
+        txn = fz(20, 2000.0, DEPOSIT)
+        client.resolve_transfer_payee()
+        tag_length = len(client.famzoo_to_ynab(txn).import_id) + 3
+        row["memo"] = "x" * (MEMO_LIMIT - tag_length)
+        self.assertEqual(client.sync_famzoo_transactions([txn]), (0, 0, 1))
+        self.assertEqual(len(row["memo"]), MEMO_LIMIT)
+        self.assertFalse(client.last_plan.links[0].untagged)
 
     def test_full_memo_is_not_truncated(self):
         note = "x" * 195

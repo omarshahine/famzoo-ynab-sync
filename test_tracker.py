@@ -59,6 +59,26 @@ class SettledRedescriptionTests(unittest.TestCase):
         new, resettled = self.tracker.split_new_transactions([first, second])
         self.assertEqual(([t.transaction_id for t in new], resettled), (["b"], []))
 
+    def test_ambiguous_settled_replacement_and_new_purchase_fail_closed(self):
+        pending = tx("a", "STORE SEATTLE USA")
+        self.tracker.mark_imported([pending])
+        replacement = tx("b", "STORE SEATTLE WA")
+        distinct = tx("c", "STORE SEATTLE WA")
+        for rows in ([replacement, distinct], [distinct, replacement]):
+            with self.assertRaisesRegex(ValueError, "Ambiguous settled purchases"):
+                self.tracker.split_new_transactions(rows)
+        self.assertEqual(self.tracker.state.imported_transaction_ids, ["a"])
+
+    def test_replayed_ids_do_not_inflate_counts(self):
+        first = tx("a", "STORE SEATTLE WA")
+        second = tx("b", "STORE SEATTLE USA")
+        self.tracker.mark_imported([first])
+        self.tracker.mark_imported([first, first])  # force replay, including duplicate ID
+        persisted = TransactionTracker(self.path)
+        self.assertEqual(persisted.state.total_imported, 1)
+        self.assertEqual(len(persisted.state.imported_settle_keys), 1)
+        self.assertEqual(persisted.split_new_transactions([first, second]), ([second], []))
+
     def test_same_purchase_on_another_card_is_not_a_duplicate(self):
         self.tracker.mark_imported(self.tracker.split_new_transactions([tx("a", "STORE SEATTLE USA")])[0])
         new, _ = self.tracker.split_new_transactions([tx("b", "STORE SEATTLE WA", account="***2222")])

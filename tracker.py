@@ -80,6 +80,7 @@ class TransactionTracker:
     def __init__(self, state_file: Optional[str] = None, *, read_only: bool = False):
         self.state_file = Path(state_file or self.DEFAULT_STATE_FILE)
         self.read_only = read_only
+        self.settlement_holds = set()
         self.state = self._load_state()
 
     def _load_state(self) -> SyncState:
@@ -135,13 +136,22 @@ class TransactionTracker:
             self.state.imported_settle_keys = [settle_key(tx) for tx in transactions if self.is_imported(tx)]
             self._save_state()
         imported = Counter(self.state.imported_settle_keys)
-        fetched = Counter(settle_key(tx) for tx in transactions)
+        known = Counter(settle_key(tx) for tx in transactions if self.is_imported(tx))
+        unseen = Counter(settle_key(tx) for tx in transactions if not self.is_imported(tx))
+        self.settlement_holds.clear()
         new, resettled = [], []
         for tx in transactions:
             if self.is_imported(tx):
                 continue
             key = settle_key(tx)
-            (resettled if imported[key] >= fetched[key] else new).append(tx)
+            remaining = max(0, imported[key] - known[key])
+            if 0 < remaining < unseen[key]:
+                # A settled replacement and a new purchase share this signature.
+                # Importing all duplicates a purchase; picking one arbitrarily
+                # could attach the wrong date or memo to the new entry.
+                self.settlement_holds.add(tx.transaction_id)
+                continue
+            (resettled if remaining else new).append(tx)
         return new, resettled
 
     def mark_imported(self, transactions: list[FamZooTransaction], resettled: bool = False,
@@ -157,12 +167,19 @@ class TransactionTracker:
         if untagged_transfer_claims:
             self.state.untagged_transfer_claims.update(untagged_transfer_claims)
 
-        # Add new transaction IDs
-        new_ids = [tx.transaction_id for tx in transactions]
-        self.state.imported_transaction_ids.extend(new_ids)
+        # Force may resubmit existing IDs to YNAB, but does not count them as new purchases.
+        known_ids = set(self.state.imported_transaction_ids)
+        if self.state.imported_settle_keys is None:
+            self.state.imported_settle_keys = [settle_key(tx) for tx in transactions
+                                               if tx.transaction_id in known_ids]
+        new_transactions = []
+        for tx in transactions:
+            if tx.transaction_id not in known_ids:
+                known_ids.add(tx.transaction_id)
+                new_transactions.append(tx)
+                self.state.imported_transaction_ids.append(tx.transaction_id)
         if not resettled:
-            self.state.imported_settle_keys = (self.state.imported_settle_keys or []) + [
-                settle_key(tx) for tx in transactions]
+            self.state.imported_settle_keys.extend(settle_key(tx) for tx in new_transactions)
 
         # Trim to max size (keep most recent)
         if len(self.state.imported_transaction_ids) > self.MAX_TRACKED_IDS:
@@ -177,7 +194,7 @@ class TransactionTracker:
         # Update sync metadata
         self.state.last_sync_date = datetime.now().isoformat()
         if not resettled:
-            self.state.total_imported += len(transactions)
+            self.state.total_imported += len(new_transactions)
 
         # Save state
         self._save_state()

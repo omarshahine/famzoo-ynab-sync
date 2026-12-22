@@ -11,6 +11,7 @@ from unittest.mock import patch
 from click.testing import CliRunner
 
 from main import cli
+from tracker import TransactionTracker
 from datetime import datetime
 
 from famzoo import FamZooTransaction
@@ -155,6 +156,28 @@ class TransferLinkTests(unittest.TestCase):
         self.assertEqual(client.sync_famzoo_transactions([fz(20, 2000.0, DEPOSIT)]), (0, 0, 1))
         self.assertEqual(client.patched, [{"id": "bank", "cleared": "cleared"}])
         self.assertTrue(client.last_plan.links[0].untagged)
+
+    def test_cli_imports_unrelated_rows_without_marking_settlement_holds(self):
+        first = fz(20, -20.0, "STORE SEATTLE USA")
+        replacement = fz(20, -20.0, "STORE SEATTLE WA")
+        distinct = fz(20, -20.0, "STORE SEATTLE WA")
+        distinct.transaction_id = "second-store-charge"
+        unrelated = fz(21, -10.0, "OTHER STORE")
+        config = SimpleNamespace(famzoo_account_names=["test-card"], ynab_api_token="stub",
+                                 ynab_budget_id="budget", ynab_account_id=FAMZOO,
+                                 ynab_transfer_account_id=CHECKING)
+        client = FakeClient([])
+        client.test_connection = lambda: True
+        with CliRunner().isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions", return_value=([replacement, distinct, unrelated], [])), \
+             patch("main.YNABClient", return_value=client):
+            TransactionTracker().mark_imported([first])
+            result = CliRunner().invoke(cli, ["sync"])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertIn("Held 2 ambiguous settled purchases for review", result.output)
+            self.assertEqual([t.amount for t in client.created], [-10000])
+            self.assertEqual(TransactionTracker().state.imported_transaction_ids,
+                             [first.transaction_id, unrelated.transaction_id])
 
     def test_cli_preview_does_not_create_or_rewrite_state(self):
         config = SimpleNamespace(famzoo_account_names=["test-card"], ynab_api_token="stub",

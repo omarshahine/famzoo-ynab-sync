@@ -201,6 +201,27 @@ class TransferLinkTests(unittest.TestCase):
             tracker.reset()
             self.assertEqual(tracker.state.destination, ["verified", FAMZOO])
 
+    def test_opt_in_transfer_review_holds_late_leg_not_unrelated_purchase(self):
+        out = fz(20, -20, "Transfer to Kids Spending for Sam:")
+        late = fz(20, 20, "Transfer from Kids Spending for Alex:")
+        late.account = "***2222"
+        unrelated = fz(21, -10.0, "OTHER STORE")
+        config = SimpleNamespace(famzoo_account_names=["test-card"], ynab_api_token="stub",
+                                 ynab_budget_id="budget", ynab_account_id=FAMZOO,
+                                 ynab_transfer_account_id=CHECKING)
+        client = FakeClient([])
+        client.test_connection = lambda: True
+        with CliRunner().isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions", return_value=([out, late, unrelated], [])), \
+             patch("main.YNABClient", return_value=client):
+            TransactionTracker().mark_imported([out])
+            result = CliRunner().invoke(cli, ["sync", "--hold-unverified-transfers"])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertIn("Held 1 unverified transfer legs for review", result.output)
+            self.assertEqual([t.amount for t in client.created], [-10000])
+            self.assertEqual(TransactionTracker().state.imported_transaction_ids,
+                             [out.transaction_id, unrelated.transaction_id])
+
     def test_cli_preview_does_not_create_or_rewrite_state(self):
         config = SimpleNamespace(famzoo_account_names=["test-card"], ynab_api_token="stub",
                                  ynab_budget_id="budget", ynab_account_id=FAMZOO,

@@ -231,6 +231,23 @@ def smart_title_case(text: str) -> str:
     return " ".join(result)
 
 
+def unverified_transfer_candidates(transactions) -> set[str]:
+    """Find all legs that could pair under the legacy heuristic, without choosing a pair."""
+    groups = {}
+    for tx in transactions:
+        if is_transfer(tx.description):
+            groups.setdefault((tx.date.date(), round(abs(tx.amount), 2)), []).append(tx)
+    holds = set()
+    for legs in groups.values():
+        out_accounts = {tx.account for tx in legs if tx.amount < 0}
+        in_accounts = {tx.account for tx in legs if tx.amount > 0}
+        for tx in legs:
+            opposite = out_accounts if tx.amount > 0 else in_accounts if tx.amount < 0 else set()
+            if opposite - {tx.account}:
+                holds.add(tx.transaction_id)
+    return holds
+
+
 def find_internal_transfers(transactions) -> set:
     """IDs of transfers that moved money between two of the synced cards.
 

@@ -19,7 +19,7 @@ from config import Config
 from famzoo import FamZooScraper, FamZooTransaction
 from ynab import YNABClient
 from tracker import TransactionTracker
-from payee import find_internal_transfers, normalize_payee, is_transfer
+from payee import find_internal_transfers, normalize_payee, is_transfer, unverified_transfer_candidates
 
 
 def parse_date(date_str: str) -> datetime:
@@ -44,9 +44,14 @@ def print_status(message: str, status: str = "info"):
     click.secho(f"[{status.upper()}] {message}", fg=colors.get(status, "white"))
 
 
-def require_no_settlement_holds(tracker):
+def require_no_holds(tracker, transfer_holds=0):
+    messages = []
     if tracker.settlement_holds:
-        raise ValueError(f"Held {len(tracker.settlement_holds)} ambiguous settled purchases for review")
+        messages.append(f"Held {len(tracker.settlement_holds)} ambiguous settled purchases for review")
+    if transfer_holds:
+        messages.append(f"Held {transfer_holds} unverified transfer legs for review")
+    if messages:
+        raise ValueError("; ".join(messages))
 
 
 def fetch_transactions(config, since_date=None, max_pages=5):
@@ -133,8 +138,10 @@ def bind_destination(ctx, budget_id, account_id):
 @click.option("--max-pages", default=5, help="Maximum number of transaction pages to fetch")
 @click.option("--force", is_flag=True, help="Sync all transactions, ignoring tracking state")
 @click.option("--since", default=None, help="Only sync transactions after this date (YYYY-MM-DD)")
+@click.option("--hold-unverified-transfers", is_flag=True,
+              help="Hold opposing legs across cards instead of guessing a card-to-card match.")
 @click.pass_context
-def sync(ctx, dry_run, max_pages, force, since):
+def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
     """Sync transactions from FamZoo to YNAB."""
     try:
         # Load configuration
@@ -180,7 +187,8 @@ def sync(ctx, dry_run, max_pages, force, since):
         # Fetch transactions with date filter applied at source
         print_status(f"Connecting to FamZoo ({len(config.famzoo_account_names)} account(s))...", "info")
         transactions, _ = fetch_transactions(config, since_date, max_pages)
-        internal_ids = find_internal_transfers(transactions)
+        possible = unverified_transfer_candidates(transactions) if hold_unverified_transfers else set()
+        internal_ids = set() if hold_unverified_transfers else find_internal_transfers(transactions)
 
         if not transactions:
             print_status("No transactions found in FamZoo.", "warning")
@@ -190,8 +198,15 @@ def sync(ctx, dry_run, max_pages, force, since):
 
         # Filter out already imported transactions
         new_transactions, resettled = tracker.split_new_transactions(transactions)
+        # Include unsettled rewrites in the hold: neither side is safe to mark
+        # imported until the opposite card and direction are confirmed.
+        transfer_holds = len({tx.transaction_id for tx in (transactions if force else new_transactions + resettled)
+                              if tx.transaction_id in possible})
+        new_transactions = [tx for tx in new_transactions if tx.transaction_id not in possible]
+        resettled = [tx for tx in resettled if tx.transaction_id not in possible]
         if force:
-            new_transactions = [tx for tx in transactions if tx.transaction_id not in tracker.settlement_holds]
+            new_transactions = [tx for tx in transactions
+                                if tx.transaction_id not in tracker.settlement_holds | possible]
             print_status("Force mode: replaying transactions outside settlement review", "warning")
         else:
             if resettled:
@@ -201,7 +216,7 @@ def sync(ctx, dry_run, max_pages, force, since):
                     tracker.mark_imported(resettled, resettled=True)
 
         if not new_transactions:
-            require_no_settlement_holds(tracker)
+            require_no_holds(tracker, transfer_holds)
             print_status("No new transactions to sync.", "success")
             return
 
@@ -248,7 +263,7 @@ def sync(ctx, dry_run, max_pages, force, since):
                                  "its link would be saved in local sync state", "warning")
             print_status(f"Would create {len(plan.to_create) if plan else 0} transactions", "info")
             print_status("Dry run mode - no changes made", "warning")
-            require_no_settlement_holds(tracker)
+            require_no_holds(tracker, transfer_holds)
             return
 
         # Sync transactions
@@ -273,7 +288,7 @@ def sync(ctx, dry_run, max_pages, force, since):
             print_status(f"Skipped {duplicates} duplicate transactions", "info")
         if internal:
             print_status(f"Skipped {internal} transfers between synced cards", "info")
-        require_no_settlement_holds(tracker)
+        require_no_holds(tracker, transfer_holds)
 
     except ValueError as e:
         print_status(str(e), "error")
@@ -423,7 +438,7 @@ def skip(ctx):
             return
 
         new_transactions = tracker.filter_new_transactions(transactions)
-        require_no_settlement_holds(tracker)
+        require_no_holds(tracker)
 
         if not new_transactions:
             print_status("No new transactions to skip.", "success")

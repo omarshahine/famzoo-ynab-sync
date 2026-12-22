@@ -6,7 +6,7 @@ import unittest
 from datetime import datetime
 
 from famzoo import FamZooTransaction
-from payee import find_internal_transfers
+from payee import find_internal_transfers, unverified_transfer_candidates
 
 
 def tx(tid, day, amount, desc, account):
@@ -20,6 +20,16 @@ class InternalTransferTests(unittest.TestCase):
                tx("in", 1, 697.08, "Transfer from Kids Spending for Alex:", "***2222"),
                tx("buy", 1, -697.08, "SOME STORE SEATTLE WA", "***2222")]
         self.assertEqual(find_internal_transfers(txs), {"out", "in"})
+
+    def test_hold_candidates_are_stable_across_orders_without_choosing_pairs(self):
+        out_a = tx("out-a", 1, -20, "Transfer to Kids Spending for Sam:", "A")
+        out_b = tx("out-b", 1, -20, "Transfer to Kids Spending for Sam:", "B")
+        in_b = tx("in-b", 1, 20, "Transfer from Kids Spending for Alex:", "B")
+        bank = tx("bank", 1, 20, "Direct Deposit: TEST BANK", "C")
+        unrelated = tx("purchase", 1, -20, "TEST PURCHASE", "D")
+        for incoming in ([bank, in_b], [in_b, bank]):
+            self.assertEqual(unverified_transfer_candidates([out_a, out_b, *incoming, unrelated]),
+                             {"out-a", "out-b", "in-b", "bank"})
 
     def test_purchase_does_not_pair_with_equal_incoming_transfer(self):
         txs = [tx("buy", 1, -20.0, "SOME STORE SEATTLE WA", "***1111"),

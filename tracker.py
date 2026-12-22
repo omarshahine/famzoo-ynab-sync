@@ -93,9 +93,9 @@ class TransactionTracker:
             return SyncState.empty()
 
     def _save_state(self):
+        """Save state to file unless this run is a preview."""
         if self.read_only:
             return
-        """Save state to file."""
         with open(self.state_file, "w") as f:
             json.dump(self.state.to_dict(), f, indent=2)
 

@@ -26,6 +26,7 @@ class SyncState:
     # re-describes when it settles isn't imported a second time. None = not seeded yet.
     imported_settle_keys: Optional[list[str]] = None
 
+    destination: Optional[list[str]] = None
     untagged_transfer_claims: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -42,6 +43,7 @@ class SyncState:
             total_imported=data.get("total_imported", 0),
             first_sync_date=data.get("first_sync_date", ""),
             imported_settle_keys=data.get("imported_settle_keys"),
+            destination=data.get("destination"),
             untagged_transfer_claims=data.get("untagged_transfer_claims", {}),
         )
 
@@ -111,6 +113,18 @@ class TransactionTracker:
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
+
+    def check_destination(self, budget_id: str, account_id: str):
+        bound = self.state.destination
+        if bound is not None and bound != [budget_id, account_id]:
+            raise ValueError("Sync state is bound to a different YNAB destination")
+
+    def bind_destination(self, budget_id: str, account_id: str):
+        """Record an explicitly verified destination without importing history."""
+        self.check_destination(budget_id, account_id)
+        if self.state.destination is None:
+            self.state.destination = [budget_id, account_id]
+            self._save_state()
 
     def is_imported(self, transaction: FamZooTransaction) -> bool:
         """Check if a transaction has already been imported."""
@@ -234,5 +248,7 @@ class TransactionTracker:
 
     def reset(self):
         """Reset tracking state."""
+        destination = self.state.destination
         self.state = SyncState.empty()
+        self.state.destination = destination
         self._save_state()

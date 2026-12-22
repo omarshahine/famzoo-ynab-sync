@@ -179,6 +179,28 @@ class TransferLinkTests(unittest.TestCase):
             self.assertEqual(TransactionTracker().state.imported_transaction_ids,
                              [first.transaction_id, unrelated.transaction_id])
 
+    def test_bound_destination_rejects_mismatch_before_source_access(self):
+        config = SimpleNamespace(ynab_budget_id="verified", ynab_account_id=FAMZOO)
+        with CliRunner().isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions") as fetch, patch("main.YNABClient") as client:
+            tracker = TransactionTracker()
+            tracker.mark_imported([fz(20, 2000.0, DEPOSIT)])
+            prior = tracker.state.imported_transaction_ids.copy()
+            runner = CliRunner()
+            args = ["bind-destination", "--budget-id", "verified", "--account-id", FAMZOO]
+            self.assertEqual(runner.invoke(cli, args).exit_code, 0)
+            self.assertEqual(TransactionTracker().state.imported_transaction_ids, prior)
+            config.ynab_budget_id = "other"
+            result = runner.invoke(cli, ["sync"])
+            self.assertEqual(result.exit_code, 1, result.output)
+            self.assertIn("bound to a different YNAB destination", result.output)
+            fetch.assert_not_called()
+            client.assert_not_called()
+            self.assertEqual(TransactionTracker().state.imported_transaction_ids, prior)
+            tracker = TransactionTracker()
+            tracker.reset()
+            self.assertEqual(tracker.state.destination, ["verified", FAMZOO])
+
     def test_cli_preview_does_not_create_or_rewrite_state(self):
         config = SimpleNamespace(famzoo_account_names=["test-card"], ynab_api_token="stub",
                                  ynab_budget_id="budget", ynab_account_id=FAMZOO,

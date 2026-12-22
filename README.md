@@ -449,3 +449,17 @@ This opens the Shortcuts app and prompts you to add it. If the Shortcut is not i
 ## License
 
 MIT License
+
+### Offline migration checks
+
+`python main.py audit-export /path/to/export.csv` reports the number of legacy
+identity groups with distinguishable rows in a local CSV, without connecting to
+either service or modifying the file. A collision returns a nonzero status.
+This does not assign new IDs or re-import any historical rows.
+
+If you have verified which YNAB budget and account own the existing tracker,
+`python main.py bind-destination --budget-id ID --account-id ID` records that
+mapping locally. The IDs must match the configured destination. It makes no
+network calls and preserves imported IDs. Once bound, sync, status, and skip
+refuse a different destination before contacting either service. Existing
+unbound state is never bound automatically. Reset preserves the binding.

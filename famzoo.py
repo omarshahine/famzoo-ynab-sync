@@ -234,10 +234,18 @@ class FamZooScraper:
             download_info.value.save_as(tmp_path)
             return self._parse_csv_file(tmp_path)
 
-    def _parse_csv_file(self, csv_path: str) -> list[FamZooTransaction]:
+    @classmethod
+    def count_export_collisions(cls, csv_path: str) -> int:
+        """Count potentially distinct groups collapsed by the legacy CSV identity."""
+        collisions = set()
+        cls._parse_csv_file(csv_path, collisions)
+        return len(collisions)
+
+    @classmethod
+    def _parse_csv_file(cls, csv_path: str, collisions: Optional[set[str]] = None) -> list[FamZooTransaction]:
         """Parse transactions from a CSV file."""
         transactions = []
-        seen_ids = set()
+        seen = {}
 
         required = {"Transaction Date", "Description", "Amount"}
         with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
@@ -249,18 +257,23 @@ class FamZooScraper:
                     if None in row:
                         raise ValueError(f"Invalid FamZoo CSV row {reader.line_num}")
                     try:
-                        transaction = self._parse_csv_row(row)
+                        transaction = cls._parse_csv_row(row)
                     except ValueError as exc:
                         raise ValueError(f"Invalid FamZoo CSV row {reader.line_num}") from exc
-                    if transaction and transaction.transaction_id not in seen_ids:
-                        transactions.append(transaction)
-                        seen_ids.add(transaction.transaction_id)
+                    if transaction:
+                        key = transaction.transaction_id
+                        if key not in seen:
+                            transactions.append(transaction)
+                            seen[key] = row
+                        elif collisions is not None and row != seen[key]:
+                            collisions.add(key)
             except csv.Error as exc:
                 raise ValueError(f"Invalid FamZoo CSV near row {reader.line_num}") from exc
 
         return transactions
 
-    def _parse_csv_row(self, row: dict) -> Optional[FamZooTransaction]:
+    @staticmethod
+    def _parse_csv_row(row: dict) -> Optional[FamZooTransaction]:
         """Parse a transaction or skip an explicitly excluded row."""
         date_str = (row.get("Transaction Date") or "").strip()
         description = (row.get("Description") or "").strip()

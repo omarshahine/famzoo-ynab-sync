@@ -18,12 +18,15 @@ def tx(tid, desc, amount=-15.0, day=7, account="***1111"):
 
 class SettledRedescriptionTests(unittest.TestCase):
     def setUp(self):
-        self.path = os.path.join(tempfile.mkdtemp(), "state.json")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = os.path.join(directory.name, "state.json")
         self.tracker = TransactionTracker(self.path)
 
     def test_pending_then_settled_description_is_imported_once(self):
         pending = tx("p", "PHARMACY SEATTLE USA")
         self.tracker.mark_imported(self.tracker.split_new_transactions([pending])[0])
+        self.tracker = TransactionTracker(self.path)
         settled = tx("s", "PHARMACY SEATTLE WA")  # pending row is gone from the fetch
         new, resettled = self.tracker.split_new_transactions([settled])
         self.assertEqual((new, [t.transaction_id for t in resettled]), ([], ["s"]))

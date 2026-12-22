@@ -4,10 +4,17 @@ Run with:  python -m unittest test_ynab
 No test talks to YNAB: the client's HTTP methods are replaced with fakes.
 """
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from click.testing import CliRunner
+
+from main import cli
 from datetime import datetime
 
 from famzoo import FamZooTransaction
-from ynab import YNABClient, plan_transfer_links
+from ynab import MEMO_LIMIT, YNABClient, plan_transfer_links
 
 CHECKING = "acct-checking"
 FAMZOO = "acct-famzoo"
@@ -131,12 +138,79 @@ class TransferLinkTests(unittest.TestCase):
         client.sync_famzoo_transactions([fz(20, 2000.0, DEPOSIT)])
         self.assertTrue(client.patched[0]["memo"].startswith("Holiday money [FZYN:20261120:"))
 
+    def test_tag_exactly_fits_memo_limit(self):
+        row = existing("bank", 19, 2000.0)
+        client = FakeClient([row])
+        txn = fz(20, 2000.0, DEPOSIT)
+        client.resolve_transfer_payee()
+        tag_length = len(client.famzoo_to_ynab(txn).import_id) + 3
+        row["memo"] = "x" * (MEMO_LIMIT - tag_length)
+        self.assertEqual(client.sync_famzoo_transactions([txn]), (0, 0, 1))
+        self.assertEqual(len(row["memo"]), MEMO_LIMIT)
+        self.assertFalse(client.last_plan.links[0].untagged)
+
     def test_full_memo_is_not_truncated(self):
         note = "x" * 195
         client = FakeClient([existing("bank", 19, 2000.0, memo=note, cleared="uncleared")])
         self.assertEqual(client.sync_famzoo_transactions([fz(20, 2000.0, DEPOSIT)]), (0, 0, 1))
         self.assertEqual(client.patched, [{"id": "bank", "cleared": "cleared"}])
         self.assertTrue(client.last_plan.links[0].untagged)
+
+    def test_cli_preview_does_not_create_or_rewrite_state(self):
+        config = SimpleNamespace(famzoo_account_names=["test-card"], ynab_api_token="stub",
+                                 ynab_budget_id="budget", ynab_account_id=FAMZOO,
+                                 ynab_transfer_account_id=CHECKING)
+        row = existing("bank", 19, 2000.0, cleared="uncleared")
+        client = FakeClient([row])
+        client.test_connection = lambda: True
+        with CliRunner().isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions", return_value=([fz(20, 2000.0, DEPOSIT)], [])), \
+             patch("main.YNABClient", return_value=client):
+            path = Path(".famzoo_sync_state.json")
+            result = CliRunner().invoke(cli, ["sync", "--dry-run"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("Would link", result.output)
+            self.assertFalse(path.exists())
+            path.write_text('{"imported_transaction_ids": []}\n')
+            before = path.read_bytes()
+            result = CliRunner().invoke(cli, ["sync", "--dry-run"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual((client.created, client.patched), ([], []))
+            self.assertEqual((row["cleared"], row["memo"]), ("uncleared", None))
+
+    def test_cli_keeps_a_full_memo_claim_across_runs(self):
+        for memo in ("x" * 195, "taggable"):
+            with self.subTest(memo=memo), CliRunner().isolated_filesystem():
+                row = existing("bank", 19, 2000.0, memo=memo, cleared="reconciled")
+                clients = []
+
+                def make_client(**kwargs):
+                    client = FakeClient([row])
+                    client.untagged_transfer_claims = kwargs.get("untagged_transfer_claims", {})
+                    client.test_connection = lambda: True
+                    clients.append(client)
+                    return client
+
+                config = SimpleNamespace(famzoo_account_names=["test-card"], ynab_api_token="stub",
+                                         ynab_budget_id="budget", ynab_account_id=FAMZOO,
+                                         ynab_transfer_account_id=CHECKING)
+                first, second = fz(20, 2000.0, DEPOSIT), fz(21, 2000.0, DEPOSIT)
+                with patch("main.Config.from_env", return_value=config), \
+                     patch("main.fetch_transactions", side_effect=[([first], []), ([first, second], [])]), \
+                     patch("main.YNABClient", side_effect=make_client):
+                    for _ in range(2):
+                        result = CliRunner().invoke(cli, ["sync"])
+                        self.assertEqual(result.exit_code, 0, result.output)
+
+                self.assertEqual(clients[0].created, [])
+                self.assertEqual([t.date for t in clients[1].created], ["2026-11-21"])
+                self.assertEqual(clients[1].patched, [])
+                self.assertEqual(row["cleared"], "reconciled")
+                if len(memo) == 195:
+                    self.assertEqual(row["memo"], memo)
+                else:
+                    self.assertTrue(row["memo"].startswith(memo + " [FZYN:"))
 
     def test_second_transfer_without_bank_row_is_created_not_overmatched(self):
         client = FakeClient([existing("b1", 3, 500.0)])
@@ -148,6 +222,13 @@ class TransferLinkTests(unittest.TestCase):
         self.assertEqual(client.sync_famzoo_transactions([fz(5, 500.0, "Direct Deposit: SCHWAB BANK ")]),
                          (1, 0, 0))
         self.assertEqual(client.patched, [])
+
+    def test_window_boundary(self):
+        for day, expected in ((15, (0, 0, 1)), (14, (1, 0, 0)),
+                              (25, (0, 0, 1)), (26, (1, 0, 0))):
+            with self.subTest(day=day):
+                client = FakeClient([existing("bank", day, 2000.0)])
+                self.assertEqual(client.sync_famzoo_transactions([fz(20, 2000.0, DEPOSIT)]), expected)
 
     def test_rows_outside_window_other_accounts_or_other_amounts_are_ignored(self):
         rows = [existing("old", 13, 2000.0), existing("savings", 19, 2000.0, transfer_account=OTHER),

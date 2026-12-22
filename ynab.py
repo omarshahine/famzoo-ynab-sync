@@ -61,13 +61,15 @@ class YNABClient:
 
     BASE_URL = "https://api.ynab.com/v1"
 
-    def __init__(self, api_token: str, budget_id: str, account_id: str, transfer_account_id: Optional[str] = None):
+    def __init__(self, api_token: str, budget_id: str, account_id: str, transfer_account_id: Optional[str] = None,
+                 untagged_transfer_claims: Optional[dict[str, str]] = None):
         self.transfer_payee_id: Optional[str] = None  # resolved lazily from the transfer account
         self.last_plan: Optional["SyncPlan"] = None
         self.api_token = api_token
         self.budget_id = budget_id
         self.account_id = account_id
         self.transfer_account_id = transfer_account_id
+        self.untagged_transfer_claims = untagged_transfer_claims or {}
         self.session = requests.Session()
         self.session.headers.update({
             "Authorization": f"Bearer {api_token}",
@@ -208,7 +210,7 @@ class YNABClient:
             return SyncPlan(to_create=ynab_transactions)
         earliest = min(date.fromisoformat(t.date) for t in transfers)
         existing = self.get_account_transactions(earliest - timedelta(days=MATCH_WINDOW_DAYS))
-        return plan_transfer_links(ynab_transactions, existing, self.transfer_account_id)
+        return plan_transfer_links(ynab_transactions, existing, self.transfer_account_id, self.untagged_transfer_claims)
 
     def sync_famzoo_transactions(
         self, famzoo_transactions: list[FamZooTransaction]
@@ -275,7 +277,7 @@ class TransferLink:
     def untagged(self) -> bool:
         """True when the memo is too full to hold the link tag (the row is still claimed)."""
         memo = self.existing.get("memo") or ""
-        return bool(memo) and self.new.import_id not in memo and len(memo) + 2 + len(self.new.import_id) + 2 > MEMO_LIMIT
+        return bool(memo) and self.new.import_id not in memo and len(memo) + 1 + len(f"[{self.new.import_id}]") > MEMO_LIMIT
 
 
 @dataclass
@@ -292,7 +294,8 @@ def _is_famzoo_linked(existing: dict) -> bool:
 
 
 def plan_transfer_links(
-    ynab_transactions: list[YNABTransaction], existing: list[dict], transfer_account_id: Optional[str]
+    ynab_transactions: list[YNABTransaction], existing: list[dict], transfer_account_id: Optional[str],
+    untagged_transfer_claims: Optional[dict[str, str]] = None,
 ) -> SyncPlan:
     """Pair FamZoo transfers with transfers already in the FamZoo account.
 
@@ -307,6 +310,7 @@ def plan_transfer_links(
     many transfers as possible and, among those pairings, keeps dates closest,
     so equal transfers a few days apart never strand one another.
     """
+    claims = untagged_transfer_claims or {}
     live = [e for e in existing if not e.get("deleted")]
     present_ids = {e.get("import_id") for e in live if e.get("import_id")}
     links, linked = [], set()
@@ -314,7 +318,8 @@ def plan_transfer_links(
     for tx in ynab_transactions:
         if not tx.is_transfer or not transfer_account_id or tx.import_id in present_ids:
             continue  # not a transfer, or YNAB's import_id dedup already covers it
-        already = next((e for e in live if tx.import_id in (e.get("memo") or "")), None)
+        already = next((e for e in live if tx.import_id in (e.get("memo") or "")
+                        or claims.get(e["id"]) == tx.import_id), None)
         if already:
             links.append(TransferLink(tx, already))  # claimed on an earlier run
             linked.add(id(tx))
@@ -327,7 +332,7 @@ def plan_transfer_links(
         tx_date = date.fromisoformat(tx.date)
         for j, e in enumerate(live):
             if (e.get("transfer_account_id") != transfer_account_id or e.get("amount") != tx.amount
-                    or _is_famzoo_linked(e)):
+                    or e["id"] in claims or _is_famzoo_linked(e)):
                 continue
             gap = abs((date.fromisoformat(e["date"]) - tx_date).days)
             if gap <= MATCH_WINDOW_DAYS:

@@ -3,7 +3,7 @@
 import json
 import re
 from collections import Counter
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -24,6 +24,8 @@ class SyncState:
     # re-describes when it settles isn't imported a second time. None = not seeded yet.
     imported_settle_keys: Optional[list[str]] = None
 
+    untagged_transfer_claims: dict[str, str] = field(default_factory=dict)
+
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
         return asdict(self)
@@ -38,6 +40,7 @@ class SyncState:
             total_imported=data.get("total_imported", 0),
             first_sync_date=data.get("first_sync_date", ""),
             imported_settle_keys=data.get("imported_settle_keys"),
+            untagged_transfer_claims=data.get("untagged_transfer_claims", {}),
         )
 
     @classmethod
@@ -72,8 +75,9 @@ class TransactionTracker:
     DEFAULT_STATE_FILE = ".famzoo_sync_state.json"
     MAX_TRACKED_IDS = 1000  # Keep last N transaction IDs to prevent file bloat
 
-    def __init__(self, state_file: Optional[str] = None):
+    def __init__(self, state_file: Optional[str] = None, *, read_only: bool = False):
         self.state_file = Path(state_file or self.DEFAULT_STATE_FILE)
+        self.read_only = read_only
         self.state = self._load_state()
 
     def _load_state(self) -> SyncState:
@@ -89,7 +93,9 @@ class TransactionTracker:
             return SyncState.empty()
 
     def _save_state(self):
-        """Save state to file."""
+        """Save state to file unless this run is a preview."""
+        if self.read_only:
+            return
         with open(self.state_file, "w") as f:
             json.dump(self.state.to_dict(), f, indent=2)
 
@@ -126,7 +132,8 @@ class TransactionTracker:
             (resettled if imported[key] >= fetched[key] else new).append(tx)
         return new, resettled
 
-    def mark_imported(self, transactions: list[FamZooTransaction], resettled: bool = False):
+    def mark_imported(self, transactions: list[FamZooTransaction], resettled: bool = False,
+                      untagged_transfer_claims: Optional[dict[str, str]] = None):
         """Mark transactions as imported.
 
         resettled=True records the IDs only: the purchase itself was already
@@ -134,6 +141,9 @@ class TransactionTracker:
         """
         if not transactions:
             return
+
+        if untagged_transfer_claims:
+            self.state.untagged_transfer_claims.update(untagged_transfer_claims)
 
         # Add new transaction IDs
         new_ids = [tx.transaction_id for tx in transactions]

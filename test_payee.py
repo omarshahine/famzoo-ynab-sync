@@ -21,6 +21,11 @@ class InternalTransferTests(unittest.TestCase):
                tx("buy", 1, -697.08, "SOME STORE SEATTLE WA", "***2222")]
         self.assertEqual(find_internal_transfers(txs), {"out", "in"})
 
+    def test_purchase_does_not_pair_with_equal_incoming_transfer(self):
+        txs = [tx("buy", 1, -20.0, "SOME STORE SEATTLE WA", "***1111"),
+               tx("in", 1, 20.0, "Transfer from Kids Spending for Alex:", "***2222")]
+        self.assertEqual(find_internal_transfers(txs), set())
+
     def test_one_sided_transfer_from_family_account_stays_external(self):
         txs = [tx("load", 3, 200.0, "Transfer from Family Account for Parent:", "***1111")]
         self.assertEqual(find_internal_transfers(txs), set())

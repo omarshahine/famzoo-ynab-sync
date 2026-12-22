@@ -105,7 +105,7 @@ def sync(ctx, dry_run, max_pages, force, since):
         config = Config.from_env(ctx.obj["env_file"])
 
         # Initialize tracker
-        tracker = TransactionTracker()
+        tracker = TransactionTracker(read_only=dry_run)
 
         if not force:
             sync_info = tracker.get_last_sync_info()
@@ -187,6 +187,7 @@ def sync(ctx, dry_run, max_pages, force, since):
             budget_id=config.ynab_budget_id,
             account_id=config.ynab_account_id,
             transfer_account_id=config.ynab_transfer_account_id,
+            untagged_transfer_claims=tracker.state.untagged_transfer_claims,
         )
 
         # Test YNAB connection
@@ -205,7 +206,7 @@ def sync(ctx, dry_run, max_pages, force, since):
             for link in (plan.links if plan else []):
                 if link.untagged:
                     print_status(f"Memo on the {link.existing['date']} transfer is too full for the link tag; "
-                                 "it would be claimed but left untagged", "warning")
+                                 "its link would be saved in local sync state", "warning")
             print_status(f"Would create {len(plan.to_create) if plan else 0} transactions", "info")
             print_status("Dry run mode - no changes made", "warning")
             return
@@ -215,7 +216,10 @@ def sync(ctx, dry_run, max_pages, force, since):
         created, duplicates, linked = ynab.sync_famzoo_transactions(to_create)
 
         # Update tracker
-        tracker.mark_imported(new_transactions)
+        tracker.mark_imported(new_transactions, untagged_transfer_claims={
+            link.existing["id"]: link.new.import_id
+            for link in (ynab.last_plan.links if ynab.last_plan else []) if link.untagged
+        })
 
         # Report results
         print_status(f"Created {created} new transactions in YNAB", "success")
@@ -224,7 +228,7 @@ def sync(ctx, dry_run, max_pages, force, since):
             for link in ynab.last_plan.links:
                 if link.untagged:
                     print_status(f"Left the {link.existing['date']} transfer's memo as is (no room for "
-                                 f"{link.new.import_id}); add it by hand if this row could be re-claimed", "warning")
+                                 f"{link.new.import_id}); the link was saved in local sync state", "info")
         if duplicates:
             print_status(f"Skipped {duplicates} duplicate transactions", "info")
         if internal:

@@ -463,3 +463,13 @@ mapping locally. The IDs must match the configured destination. It makes no
 network calls and preserves imported IDs. Once bound, sync, status, and skip
 refuse a different destination before contacting either service. Existing
 unbound state is never bound automatically. Reset preserves the binding.
+
+For a conservative sync without inferred card-to-card pairing, opt in with
+`sync --hold-unverified-transfers`. When equal-and-opposite transfer candidates
+appear across different cards on the same day, the sync holds all as-yet
+unhandled candidates rather than choosing a pair. This also catches new
+counterparts of previously handled rows. Unrelated transactions proceed;
+held IDs are not marked imported, and the command returns a nonzero review
+status with a count. It does not edit older YNAB entries or assume that a
+candidate is truly internal. Existing scheduled commands keep their current
+behavior unless you add the option.

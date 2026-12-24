@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+import re
 from typing import Optional
 import hashlib
 
@@ -80,32 +81,40 @@ class YNABClient:
         """Make an API request."""
         url = f"{self.BASE_URL}{endpoint}"
 
-        if method == "GET":
-            response = self.session.get(url)
-        elif method == "POST":
-            response = self.session.post(url, json=data)
-        elif method == "PATCH":
-            response = self.session.patch(url, json=data)
-        else:
+        if method not in {"GET", "POST", "PATCH"}:
             raise ValueError(f"Unsupported method: {method}")
+        result_unknown = " The write outcome is unknown." if method != "GET" else ""
+        try:
+            response = self.session.request(method, url, json=data, timeout=(10, 30), allow_redirects=False)
+        except requests.Timeout:
+            raise ValueError(f"YNAB request timed out.{result_unknown}") from None
+        except requests.RequestException:
+            raise ValueError(f"YNAB connection failed.{result_unknown}") from None
 
         if response.status_code == 401:
-            raise Exception("Invalid YNAB API token")
-        elif response.status_code == 404:
-            raise Exception("Budget or account not found")
-        elif response.status_code >= 400:
-            error_msg = response.json().get("error", {}).get("detail", response.text)
-            raise Exception(f"YNAB API error: {error_msg}")
+            raise ValueError("Invalid YNAB API token.")
+        if response.status_code == 404:
+            raise ValueError("YNAB budget or account not found.")
+        if not 200 <= response.status_code < 300:
+            unknown = result_unknown if response.status_code >= 500 else ""
+            raise ValueError(f"YNAB request failed (HTTP {response.status_code}).{unknown}")
+        try:
+            result = response.json()
+        except ValueError:
+            raise ValueError(f"YNAB returned an invalid response.{result_unknown}") from None
+        if not isinstance(result, dict) or not isinstance(result.get("data"), dict):
+            raise ValueError(f"YNAB returned an invalid response.{result_unknown}")
+        return result
 
-        return response.json()
-
-    def test_connection(self) -> bool:
+    def test_connection(self, *, raise_errors=False) -> bool:
         """Test the API connection and validate budget/account."""
         try:
             # Test by fetching budget info
             self._make_request("GET", f"/budgets/{self.budget_id}")
             return True
-        except Exception:
+        except ValueError:
+            if raise_errors:
+                raise
             return False
 
     def get_budgets(self) -> list[dict]:
@@ -121,15 +130,26 @@ class YNABClient:
     def create_transactions(self, transactions: list[YNABTransaction]) -> dict:
         """Create multiple transactions in YNAB."""
         if not transactions:
-            return {"created": [], "duplicates": []}
+            return {"transactions": [], "duplicate_import_ids": []}
 
         endpoint = f"/budgets/{self.budget_id}/transactions"
         data = {
             "transactions": [t.to_dict() for t in transactions]
         }
 
-        response = self._make_request("POST", endpoint, data)
-        return response.get("data", {})
+        result = self._make_request("POST", endpoint, data)["data"]
+        created = result.get("transactions", [])
+        duplicates = result.get("duplicate_import_ids", [])
+        message = "YNAB did not acknowledge every submitted import ID. The write outcome is unknown."
+        if not isinstance(created, list) or not isinstance(duplicates, list):
+            raise ValueError(message)
+        acknowledged = [row.get("import_id") for row in created if isinstance(row, dict)] + duplicates
+        expected = {tx.import_id for tx in transactions}
+        if (len(acknowledged) != len(created) + len(duplicates)
+                or any(not isinstance(import_id, str) for import_id in acknowledged)
+                or len(acknowledged) != len(transactions) or set(acknowledged) != expected):
+            raise ValueError(message)
+        return result
 
     def get_account_transactions(self, since: date) -> list[dict]:
         """Transactions in the FamZoo YNAB account on or after `since` (read-only)."""
@@ -162,7 +182,10 @@ class YNABClient:
         # Create a unique import_id to prevent duplicates
         # Format: FZYN:date:hash (max 36 chars)
         hash_input = f"{famzoo_tx.date.isoformat()}{famzoo_tx.description}{famzoo_tx.amount}"
-        tx_hash = hashlib.md5(hash_input.encode()).hexdigest()[:16]
+        if famzoo_tx.source_card and not famzoo_tx.use_legacy_import_id:
+            tx_hash = hashlib.sha256(f"{famzoo_tx.source_card}:{hash_input}".encode()).hexdigest()[:22]
+        else:
+            tx_hash = hashlib.md5(hash_input.encode()).hexdigest()[:16]
         import_id = f"{IMPORT_PREFIX}{famzoo_tx.date.strftime('%Y%m%d')}:{tx_hash}"
 
         # Check if this is a transfer
@@ -201,30 +224,33 @@ class YNABClient:
             )
 
     def plan_sync(self, famzoo_transactions: list[FamZooTransaction]) -> "SyncPlan":
-        """Decide what to create and which transfers YNAB already has (read-only)."""
-        if self.transfer_account_id:
+        """Plan creates and links from one snapshot, including exact legacy replay evidence."""
+        if famzoo_transactions and self.transfer_account_id:
             self.resolve_transfer_payee()
         ynab_transactions = [self.famzoo_to_ynab(tx) for tx in famzoo_transactions]
-        transfers = [t for t in ynab_transactions if t.is_transfer]
-        if not transfers:
+        legacy_ids = [(ynab_tx.import_id, tx.transaction_id)
+                      for tx, ynab_tx in zip(famzoo_transactions, ynab_transactions) if tx.use_legacy_import_id]
+        legacy = dict(legacy_ids)
+        if len(legacy) != len(legacy_ids):
+            raise ValueError("Multiple transactions share a YNAB import ID. Review them before syncing.")
+        relevant = [tx for tx in ynab_transactions if tx.is_transfer or tx.import_id in legacy]
+        if not relevant:
             return SyncPlan(to_create=ynab_transactions)
-        earliest = min(date.fromisoformat(t.date) for t in transfers)
+        earliest = min(date.fromisoformat(tx.date) for tx in relevant)
         existing = self.get_account_transactions(earliest - timedelta(days=MATCH_WINDOW_DAYS))
-        return plan_transfer_links(ynab_transactions, existing, self.transfer_account_id, self.untagged_transfer_claims)
+        return plan_transfer_links(ynab_transactions, existing, self.transfer_account_id,
+                                   self.untagged_transfer_claims, legacy)
 
-    def sync_famzoo_transactions(
-        self, famzoo_transactions: list[FamZooTransaction]
-    ) -> tuple[int, int, int]:
-        """
-        Sync FamZoo transactions to YNAB.
+    def sync_famzoo_transactions(self, famzoo_transactions: list[FamZooTransaction]) -> tuple[int, int, int]:
+        plan = self.plan_sync(famzoo_transactions)
+        if plan.legacy_holds:
+            raise ValueError("Historical replay requires exact YNAB evidence.")
+        return self.apply_sync_plan(plan)
 
-        Returns:
-            Tuple of (created_count, duplicate_count, linked_count)
-        """
-        if not famzoo_transactions:
-            return 0, 0, 0
-
-        plan = self.last_plan = self.plan_sync(famzoo_transactions)
+    def apply_sync_plan(self, plan: "SyncPlan") -> tuple[int, int, int]:
+        self.last_plan = plan
+        if len({tx.import_id for tx in plan.to_create}) != len(plan.to_create):
+            raise ValueError("Multiple transactions share a YNAB import ID. Review them before syncing.")
 
         # Claim the transfers the bank feed already imported instead of adding a second pair.
         self.update_transactions(plan.updates())
@@ -258,7 +284,7 @@ class TransferLink:
         same row and keeps re-runs from claiming it twice.
         """
         memo = self.existing.get("memo") or ""
-        if self.new.import_id in memo:
+        if f"[{self.new.import_id}]" in memo:
             return None  # linked on an earlier run
         tag = f"[{self.new.import_id}]"
         body = {"id": self.existing["id"]}
@@ -277,13 +303,14 @@ class TransferLink:
     def untagged(self) -> bool:
         """True when the memo is too full to hold the link tag (the row is still claimed)."""
         memo = self.existing.get("memo") or ""
-        return bool(memo) and self.new.import_id not in memo and len(memo) + 1 + len(f"[{self.new.import_id}]") > MEMO_LIMIT
+        return bool(memo) and f"[{self.new.import_id}]" not in memo and len(memo) + 1 + len(f"[{self.new.import_id}]") > MEMO_LIMIT
 
 
 @dataclass
 class SyncPlan:
     to_create: list[YNABTransaction]
     links: list[TransferLink] = field(default_factory=list)
+    legacy_holds: set[str] = field(default_factory=set)
 
     def updates(self) -> list[dict]:
         return [u for u in (link.update() for link in self.links) if u]
@@ -296,6 +323,7 @@ def _is_famzoo_linked(existing: dict) -> bool:
 def plan_transfer_links(
     ynab_transactions: list[YNABTransaction], existing: list[dict], transfer_account_id: Optional[str],
     untagged_transfer_claims: Optional[dict[str, str]] = None,
+    legacy_replays: Optional[dict[str, str]] = None,
 ) -> SyncPlan:
     """Pair FamZoo transfers with transfers already in the FamZoo account.
 
@@ -311,20 +339,36 @@ def plan_transfer_links(
     so equal transfers a few days apart never strand one another.
     """
     claims = untagged_transfer_claims or {}
+    legacy = legacy_replays or {}
     live = [e for e in existing if not e.get("deleted")]
     present_ids = {e.get("import_id") for e in live if e.get("import_id")}
-    links, linked = [], set()
+    links, linked, held = [], set(), set()
     pending = []
+    evidence = {}
+    for row in live:
+        tags = set(re.findall(r"\[(FZYN:[^\[\]]+)\]", row.get("memo") or ""))
+        if row.get("id") in claims:
+            tags.add(claims[row["id"]])
+        evidence[row.get("id")] = tags
     for tx in ynab_transactions:
-        if not tx.is_transfer or not transfer_account_id or tx.import_id in present_ids:
-            continue  # not a transfer, or YNAB's import_id dedup already covers it
-        already = next((e for e in live if tx.import_id in (e.get("memo") or "")
-                        or claims.get(e["id"]) == tx.import_id), None)
-        if already:
-            links.append(TransferLink(tx, already))  # claimed on an earlier run
+        if tx.import_id in present_ids:
+            continue  # YNAB's import_id dedup covers it
+        matches = []
+        if tx.is_transfer and transfer_account_id:
+            matches = [e for e in live
+                       if e.get("transfer_account_id") == transfer_account_id
+                       and e.get("amount") == tx.amount
+                       and evidence[e.get("id")] == {tx.import_id}]
+        if len(matches) == 1:
+            already = matches[0]
+            links.append(TransferLink(tx, already))
             linked.add(id(tx))
             live = [e for e in live if e["id"] != already["id"]]
-        else:
+        elif tx.import_id in legacy:
+            held.add(legacy[tx.import_id])
+        elif tx.is_transfer and transfer_account_id:
+            if any(tx.import_id in tags for tags in evidence.values()):
+                raise ValueError("Existing YNAB transfer link evidence is ambiguous.")
             pending.append(tx)
 
     candidates = []  # (pending index, live index, day gap)
@@ -342,8 +386,8 @@ def plan_transfer_links(
         links.append(TransferLink(pending[i], live[j]))
         linked.add(id(pending[i]))
 
-    to_create = [tx for tx in ynab_transactions if id(tx) not in linked]
-    return SyncPlan(to_create=to_create, links=links)
+    to_create = [tx for tx in ynab_transactions if id(tx) not in linked and legacy.get(tx.import_id) not in held]
+    return SyncPlan(to_create=to_create, links=links, legacy_holds=held)
 
 
 def _match(edges: list[tuple[int, int, int]]) -> list[tuple[int, int]]:

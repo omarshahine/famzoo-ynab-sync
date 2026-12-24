@@ -4,7 +4,7 @@ A CLI tool that syncs transactions from FamZoo to YNAB (You Need A Budget).
 
 ## Features
 
-- Fetches transactions from FamZoo using browser automation (Playwright)
+- Downloads FamZoo transaction spreadsheets over HTTPS
 - Creates transactions in YNAB via their API
 - **Smart payee name normalization** - cleans up merchant names (removes prefixes like "SP", "SQ", location info, etc.)
 - **Transfer handling** - FamZoo transfers appear as proper YNAB transfers linked to your checking account
@@ -40,34 +40,27 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 4. Install Playwright browsers
+### 4. Configure environment variables
 
-```bash
-playwright install chromium
-```
-
-### 5. Configure environment variables
-
-Copy the example environment file and edit it with your credentials:
+Copy the example environment file and edit it with your non-secret settings:
 
 ```bash
 cp .env.example .env
 ```
 
-Edit `.env` with your actual values:
+Scheduled runs use `with-secrets` for `FAMZOO_PASSWORD` and `YNAB_API_KEY`.
+For manual runs, supply the password and either `YNAB_API_TOKEN` or
+`YNAB_API_KEY` in the command environment.
+
+Set these values in `.env`:
 
 ```
-# FamZoo Credentials
+# FamZoo Sign-in Names
 FAMZOO_FAMILY_NAME=YourFamilyName
 FAMZOO_MEMBER_NAME=YourMemberName
-FAMZOO_PASSWORD=your_password
 
 # FamZoo Account Name (see "Finding Your FamZoo Account Name" below)
 FAMZOO_ACCOUNT_NAME=Kids Spending
-
-# YNAB Credentials
-# Get your API token from: https://app.ynab.com/settings/developer
-YNAB_API_TOKEN=your_ynab_api_token
 
 # YNAB Budget and Account IDs
 # Use 'list-budgets' and 'list-accounts' commands to find these
@@ -106,7 +99,7 @@ The tool does a partial match, so you just need enough of the name to uniquely i
 
 ### Multiple cards:
 
-To sync several family members' cards into the same YNAB account, separate the names with `;`, e.g. `FAMZOO_ACCOUNT_NAME=***1234;***5678`. Prefer the card's last four digits: FamZoo relabels a card's `(Owner)` when it's reassigned. Each name must match exactly one FamZoo account or the sync stops with the list of available accounts. Money moved between two listed cards (same-day, equal and opposite transfers) is skipped on both sides, since it nets to zero in YNAB; transfers from any other account still become transfers to `YNAB_TRANSFER_ACCOUNT_ID`.
+To sync several family members' cards into the same YNAB account, separate the names with `;`, e.g. `FAMZOO_ACCOUNT_NAME=***1234;***5678`. Prefer the card's last four digits: FamZoo relabels a card's `(Owner)` when it's reassigned. Each name must match exactly one FamZoo account. If a match is missing or ambiguous, the sync reports the number of matches. Check the setting against the account dropdown in FamZoo. Money moved between two listed cards (same-day, equal and opposite transfers) is skipped on both sides, since it nets to zero in YNAB; transfers from any other account still become transfers to `YNAB_TRANSFER_ACCOUNT_ID`.
 
 ## Usage
 
@@ -165,7 +158,7 @@ Sync transactions from FamZoo to YNAB.
 
 Options:
 - `--dry-run`: Show what would be synced without making changes (reads YNAB to preview transfer links)
-- `--max-pages N`: Maximum number of transaction pages to fetch (default: 5)
+- `--max-pages N`: Accepted for compatibility. Transactions are downloaded as CSV.
 - `--force`: Sync all transactions, ignoring tracking state
 - `--since DATE`: Only sync transactions after this date (formats: YYYY-MM-DD, MM/DD/YYYY)
 
@@ -187,13 +180,34 @@ Test FamZoo connection and fetch transactions without syncing.
 
 ### `reset`
 
-Reset the sync tracking state (will re-sync all transactions on next run).
+Reset active tracking so the next run replays the saved history window with its original import IDs.
+Use a terminal for the confirmation. An intentional unattended reset requires
+`--yes`. The `skip` confirmation always requires a terminal.
 
 ## Automation
 
 ### macOS - Using launchd (Recommended)
 
 The repository includes a launchd plist file (`com.famzoo-ynab-sync.plist`) that runs the sync automatically every day.
+
+The schedule is 08:00 local time. The scheduled wrapper uses `with-secrets`
+from the launch agent's `PATH` and requests only `FAMZOO_PASSWORD` and
+`YNAB_API_KEY`. Replace the username in the plist's `PATH` entry as well as
+the working and log paths. Manual commands can still read credentials from
+their environment.
+
+The sync requests and verifies a 1,000-row export setting. A saturated response
+is discarded and its inclusive date range is split into two adjacent ranges.
+The sync stops without using partial results if a single day saturates, a range
+cannot be verified, or the request budget is exhausted. Scheduled output shows
+stage names, counts, and sanitized errors as they happen. The CLI gets
+five minutes, followed by a short process cleanup window. A timeout exits nonzero without retrying. If it occurs
+during YNAB writes, reconcile the destination and local state before running
+the job again. For a lost create response, an unchanged transaction from the same
+destination and export is submitted with its original YNAB import ID, so YNAB can
+report it as already imported. Only one wrapper command can run in a state
+directory at a time. A competing wrapper exits 75 and records a separate skip. For a machine move, stop the old agent and confirm it is idle before
+copying its state and enabling the new agent.
 
 #### Installation
 
@@ -204,6 +218,7 @@ The repository includes a launchd plist file (`com.famzoo-ynab-sync.plist`) that
    <key>ProgramArguments</key>
    <array>
        <string>/Users/YOUR_USERNAME/GitHub/famzoo-ynab-sync/famzoo-sync.sh</string>
+       <string>--scheduled</string>
        <string>sync</string>
    </array>
 
@@ -312,9 +327,11 @@ Add a cron job to run daily:
 crontab -e
 ```
 
-Add this line (runs at 8 AM daily):
-```
-0 8 * * * /Users/YOUR_USERNAME/GitHub/famzoo-ynab-sync/famzoo-sync.sh sync >> /Users/YOUR_USERNAME/GitHub/famzoo-ynab-sync/logs/sync.log 2>&1
+Set the path to include your `with-secrets` installation. Replace the username and adjust the checkout path for your machine. The job changes into that checkout so it uses the intended configuration and state.
+
+```cron
+PATH=/Users/YOUR_USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+0 8 * * * cd /Users/YOUR_USERNAME/GitHub/famzoo-ynab-sync && ./famzoo-sync.sh --scheduled sync >> logs/sync.log 2>&1
 ```
 
 ## Payee Name Normalization
@@ -383,9 +400,9 @@ pip install -r requirements.txt
 
 ### FamZoo login fails
 
-1. Verify your credentials in `.env`
+1. Verify the sign-in names in `.env` and the credentials supplied to the wrapper
 2. Try running `./famzoo-sync.sh test-famzoo` to debug
-3. Make sure Playwright browsers are installed: `playwright install chromium`
+3. If FamZoo rejects sign-in or does not confirm the requested account and dates, the sync stops before contacting YNAB.
 
 ### YNAB API errors
 
@@ -409,41 +426,82 @@ The tool uses a fixed floor date to ensure consistent transaction fetching and p
 - **--since flag**: Sets a specific floor date (only if not already set)
 - **--force flag**: Ignores the floor date and fetches all transactions
 
-The fixed floor ensures that every sync sees the same set of transactions, preventing duplicates that can occur with sliding date windows.
+The fixed floor ensures that every sync sees the same history, preventing
+duplicates that can occur with sliding date windows. New import IDs include
+the source card identity so identical purchases on separate cards stay
+separate. Verified historical records keep their original IDs. The sync
+holds legacy records whose card ownership is ambiguous and reports the count
+for review. Reset clears the active import list and preserves identity evidence
+so verified purchases replay with their original import IDs. Previously
+accounted-for settlement aliases remain local bookkeeping.
 
-## Notifications
+Card identity comes from the unique four-digit suffix of the card shown in FamZoo.
+The option value is only used to select the card in the current session.
+If the suffix is missing or shared, the sync stops. If a newly selected card
+appears while a previously tracked card is absent, the sync also stops before
+writing to YNAB. After comparing the card history in FamZoo and verifying
+that the replacement carries the former card's history, update the configured
+match and run `./famzoo-sync.sh bind-card-replacement --previous-suffix OLD --replacement-suffix NEW`.
+This changes only local identity metadata. A separately selected card gets
+its own import identity when the previously tracked cards remain selected.
+If a new independent card joins after an old one leaves the roster, verify
+the cards in FamZoo and run
+`./famzoo-sync.sh register-independent-card --suffix NEW`. It checks the new
+card's verified full export against prior history, refuses overlapping
+purchases, and leaves the old card's identity unchanged.
 
-After each sync, `famzoo-sync.sh` sends a notification via the macOS Shortcuts app with a summary of what happened:
+To resolve a legacy hold, run `./famzoo-sync.sh reconcile-legacy` on the
+configured Studio checkout after cutover is authorized. Review the rows
+locally against the FamZoo statement and the destination ledger. Once you
+verify a purchase is already accounted for, run
+`./famzoo-sync.sh reconcile-legacy --already-accounted TOKEN` using the
+listed token. This records the decision only in local state. Leave an
+unconfirmed row held until you can reconcile it. Reset and `sync --force`
+also verify historical legacy import IDs in YNAB before replaying them.
+For bank-feed transfers, an exact memo tag or saved claim on a matching live
+row is sufficient. Card-to-card transfers already paired locally stay out of
+YNAB. Use
+`reconcile-legacy --include-replays` to review those candidates and include
+the same flag when recording a verified already-accounted row.
 
-| Scenario | Notification |
-|----------|-------------|
-| Transactions synced | `FamZoo Sync: Created N new transactions` |
-| Nothing new | `FamZoo Sync: No new transactions` |
-| Error | `FamZoo Sync Error: <details>` |
+## Studio run reporting
 
-### Setup
+After the 08:00 run, Stu can run `venv/bin/python sync_receipt.py` at 08:10
+local time from the checkout. This read-only command reports the last real
+wrapper sync and the separate lock-contention marker. It works without
+credentials and does not invoke the sync CLI.
 
-The notification requires a macOS Shortcut called "FamZoo Notification". The Shortcut file is included in the repo.
+The wrapper atomically replaces `~/.local/state/famzoo-ynab-sync/last-run.json`.
+The directory is private and each receipt has mode `0600`. Schema version 1
+records `command` (`sync`), `trigger` (`scheduled` or `manual`), UTC
+`started_at` and nullable `finished_at`, `status`, nullable `exit_code`
+and `error_code`, and a map of available counts (`created`, `linked`, and
+`duplicates`). Dry runs, help, and other commands leave both receipts alone.
 
-To install it:
+The statuses are `running`, `success`, `failure`, `timeout`, and
+`interrupted`. An unfinished run older than six minutes reads as
+`stale_or_interrupted`. Missing and unreadable receipts are reported
+separately. Compare the start time with today's 08:00 Studio window before
+reporting a result as today's scheduled run. A manual receipt or a prior
+day's success does not establish that the scheduled run completed.
+`last-skip.json` records a lock-contended attempt with status `skipped`,
+exit code 75, and reason `lock_held`. It never replaces `last-run.json`.
 
-```bash
-open "FamZoo Notification.shortcut"
-```
-
-This opens the Shortcuts app and prompts you to add it. If the Shortcut is not installed, the sync script will print a warning with the install command.
+To exercise the reporting path without a sync or credentials, run
+`venv/bin/python -m unittest test_sync_job`. The tests create receipts in a
+temporary directory from synthetic outcomes.
 
 ## Files
 
 - `main.py` - Main CLI application
-- `famzoo.py` - FamZoo web scraper using Playwright
+- `famzoo.py` - FamZoo HTTPS client and CSV parser
 - `ynab.py` - YNAB API client
 - `tracker.py` - Transaction tracking to prevent duplicates
 - `config.py` - Configuration management
 - `payee.py` - Payee name normalization (customize merchant name mappings here)
 - `keychain.py` - macOS Keychain utilities for secret loading
-- `famzoo-sync.sh` - Shell wrapper for easy execution and notifications
-- `FamZoo Notification.shortcut` - macOS Shortcut for sync notifications
+- `famzoo-sync.sh` - Shell wrapper for the sync CLI
+- `sync_receipt.py` - Private status receipt and read-only reporting
 - `.famzoo_sync_state.json` - Sync state (auto-generated)
 
 ## License

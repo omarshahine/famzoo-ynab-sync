@@ -46,3 +46,5 @@ logs/
 
 # Clawpatch local review state
 .clawpatch/
+
+.famzoo-sync.lock

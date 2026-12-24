@@ -444,6 +444,11 @@ that the replacement carries the former card's history, update the configured
 match and run `./famzoo-sync.sh bind-card-replacement --previous-suffix OLD --replacement-suffix NEW`.
 This changes only local identity metadata. A separately selected card gets
 its own import identity when the previously tracked cards remain selected.
+If a new independent card joins after an old one leaves the roster, verify
+the cards in FamZoo and run
+`./famzoo-sync.sh register-independent-card --suffix NEW`. It checks the new
+card's verified full export against prior history, refuses overlapping
+purchases, and leaves the old card's identity unchanged.
 
 To resolve a legacy hold, run `./famzoo-sync.sh reconcile-legacy` on the
 configured Studio checkout after cutover is authorized. Review the rows
@@ -452,7 +457,10 @@ verify a purchase is already accounted for, run
 `./famzoo-sync.sh reconcile-legacy --already-accounted TOKEN` using the
 listed token. This records the decision only in local state. Leave an
 unconfirmed row held until you can reconcile it. Reset and `sync --force`
-also verify historical legacy import IDs in YNAB before replaying them. Use
+also verify historical legacy import IDs in YNAB before replaying them.
+For bank-feed transfers, an exact memo tag or saved claim on a matching live
+row is sufficient. Card-to-card transfers already paired locally stay out of
+YNAB. Use
 `reconcile-legacy --include-replays` to review those candidates and include
 the same flag when recording a verified already-accounted row.
 

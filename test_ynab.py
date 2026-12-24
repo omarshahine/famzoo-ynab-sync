@@ -723,6 +723,141 @@ class RequestDeadlineTests(unittest.TestCase):
             self.assertEqual(request.call_count, 2)
             self.assertEqual(remote, original)
 
+    def test_legacy_bank_feed_links_survive_reset_and_force_without_creates(self):
+        for command in (["sync"], ["sync", "--force"]):
+            for evidence in ("memo", "claim"):
+                with self.subTest(command=command, evidence=evidence), CliRunner().isolated_filesystem():
+                    old = fz(20, 40, "Direct Deposit: SYNTHETIC BANK")
+                    tracker = TransactionTracker()
+                    tracker.mark_imported([old])
+                    client = FakeClient([])
+                    client.test_connection = lambda **kwargs: True
+                    legacy_id = client.famzoo_to_ynab(old).import_id
+                    memo = f"[{legacy_id}]" if evidence == "memo" else "x" * MEMO_LIMIT
+                    client.rows = [existing("bank-row", 19, 40, memo=memo)]
+                    if evidence == "claim":
+                        tracker.state.untagged_transfer_claims = {"bank-row": legacy_id}
+                        tracker.save()
+                        client.untagged_transfer_claims = tracker.state.untagged_transfer_claims
+                    runner = CliRunner()
+                    if command == ["sync"]:
+                        self.assertEqual(runner.invoke(cli, ["reset", "--yes"]).exit_code, 0)
+                    old.identify_source("1111", legacy_card_unique=True)
+                    config = SimpleNamespace(famzoo_account_names=["synthetic-card"], ynab_account_id=FAMZOO,
+                                             ynab_budget_id="budget", ynab_api_token="synthetic",
+                                             ynab_transfer_account_id=CHECKING)
+                    with (
+                        patch("main.Config.from_env", return_value=config),
+                        patch("main.fetch_transactions", return_value=([old], [old.account])),
+                        patch("main.YNABClient", return_value=client),
+                    ):
+                        result = runner.invoke(cli, command)
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.assertIn("Linked 1 transfers", result.output)
+                    self.assertEqual((client.created, client.patched), ([], []))
+                    self.assertEqual(len(client.rows), 1)
+                    self.assertEqual(TransactionTracker().state.replay_transaction_ids, [])
+
+    def test_legacy_transfer_requires_exact_nonconflicting_link_evidence(self):
+        tx = fz(20, 40, "Direct Deposit: SYNTHETIC BANK")
+        tx.use_legacy_import_id = True
+        client = FakeClient([])
+        legacy_id = client.famzoo_to_ynab(tx).import_id
+        valid = existing("bank-row", 19, 40, memo=f"[{legacy_id}]")
+        for rows, claims in (
+            ([existing("bank-row", 19, 40, memo=f"prefix {legacy_id}")], {}),
+            ([dict(valid, deleted=True)], {}),
+            ([dict(valid, transfer_account_id=OTHER)], {}),
+            ([dict(valid, amount=100)], {}),
+            ([valid, dict(valid, id="second-row")], {}),
+            ([valid], {"bank-row": "FZYN:20261120:unrelated"}),
+        ):
+            with self.subTest(rows=rows, claims=claims):
+                client.rows = rows
+                client.untagged_transfer_claims = claims
+                plan = client.plan_sync([tx])
+                self.assertEqual(plan.legacy_holds, {tx.transaction_id})
+                self.assertEqual((plan.to_create, plan.links), ([], []))
+
+    def test_legacy_internal_pairs_never_require_ynab_replay_evidence(self):
+        runner = CliRunner()
+        for command in (["sync"], ["sync", "--force"]):
+            with self.subTest(command=command), runner.isolated_filesystem():
+                outgoing = fz(20, -40, "Transfer to Example: SYNTHETIC")
+                incoming = fz(20, 40, "Transfer from Example: SYNTHETIC")
+                incoming.account = "Example 2222"
+                tracker = TransactionTracker()
+                tracker.mark_imported([outgoing, incoming])
+                if command == ["sync"]:
+                    self.assertEqual(runner.invoke(cli, ["reset", "--yes"]).exit_code, 0)
+                outgoing.identify_source("1111", legacy_card_unique=True)
+                incoming.identify_source("2222", legacy_card_unique=True)
+                config = SimpleNamespace(famzoo_account_names=["synthetic-a", "synthetic-b"],
+                                         ynab_account_id=FAMZOO, ynab_budget_id="budget",
+                                         ynab_api_token="synthetic", ynab_transfer_account_id=CHECKING)
+                with (
+                    patch("main.Config.from_env", return_value=config),
+                    patch("main.fetch_transactions",
+                          return_value=([outgoing, incoming], [outgoing.account, incoming.account])),
+                    patch.object(YNABClient, "_make_request", side_effect=[{"data": {}}]) as request,
+                ):
+                    result = runner.invoke(cli, command)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertIn("Skipped 2 transfers between synced cards", result.output)
+                self.assertEqual([call.args[0] for call in request.call_args_list], ["GET"])
+                self.assertEqual(TransactionTracker().state.replay_transaction_ids, [])
+
+    def test_independent_card_registration_rejects_carried_history_and_keeps_identity(self):
+        from copy import deepcopy
+
+        old = fz(19, -3, "SYNTHETIC OLD SEATTLE USA")
+        overlap = fz(19, -3, "SYNTHETIC OLD SEATTLE WA")
+        new = fz(20, -5, "SYNTHETIC INDEPENDENT")
+        old.identify_source("1111", legacy_card_unique=True)
+        for tx in (overlap, new):
+            tx.account = "Example 2222"
+            tx.identify_source("2222", legacy_card_unique=True)
+        config = SimpleNamespace(famzoo_account_names=["synthetic-card"], ynab_account_id=FAMZOO,
+                                 ynab_budget_id="budget", ynab_api_token="synthetic",
+                                 ynab_transfer_account_id=None)
+        runner = CliRunner()
+        command = ["register-independent-card", "--suffix", "2222"]
+        with (
+            runner.isolated_filesystem(),
+            patch("main.Config.from_env", return_value=config),
+            patch("main.fetch_transactions", side_effect=[
+                ([deepcopy(new)], [new.account]),
+                ([overlap], [new.account]),
+                ([deepcopy(new)], [new.account]),
+                ([deepcopy(new)], [new.account]),
+            ]) as fetch,
+            patch.object(YNABClient, "_make_request") as request,
+        ):
+            tracker = TransactionTracker()
+            tracker.mark_imported([old])
+            previous = Path(tracker.state_file).read_bytes()
+            self.assertEqual(runner.invoke(cli, ["sync"]).exit_code, 1)
+            refused = runner.invoke(cli, command)
+            self.assertEqual(refused.exit_code, 1, refused.output)
+            self.assertIn("overlaps prior history", refused.output)
+            self.assertEqual(Path(tracker.state_file).read_bytes(), previous)
+            request.assert_not_called()
+            registered = runner.invoke(cli, command)
+            self.assertEqual(registered.exit_code, 0, registered.output)
+            self.assertEqual(fetch.call_args.args, (config,))
+            request.assert_not_called()
+            state = TransactionTracker().state
+            self.assertIn(new.source_card, state.card_sources)
+            self.assertEqual(state.card_replacements, {})
+            client = YNABClient("synthetic", "budget", FAMZOO)
+            import_id = client.famzoo_to_ynab(new).import_id
+            request.side_effect = [{"data": {}}, {"data": {"transactions": [{"import_id": import_id}]}}]
+            synced = runner.invoke(cli, ["sync"])
+            self.assertEqual(synced.exit_code, 0, synced.output)
+            self.assertEqual(request.call_args.args[2]["transactions"][0]["import_id"], import_id)
+            self.assertEqual(TransactionTracker().state.imported_transaction_ids,
+                             [old.transaction_id, new.transaction_id])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -173,7 +173,7 @@ class TransactionTracker:
         selected = {card_identity(suffix) for suffix in original.values()}
         known = self._known_cards()
         if len(selected) != len(suffixes) or (selected - known and known - selected):
-            raise ValueError("FamZoo card selection changed. Verify and bind the replacement before syncing.")
+            raise ValueError("FamZoo card selection changed. Verify and bind the replacement or register an independent card before syncing.")
         for tx in transactions:
             suffix = card_suffix(tx.account)
             if suffix in original and original[suffix] != suffix:
@@ -193,6 +193,44 @@ class TransactionTracker:
                 or card_identity(self._original_suffix(replacement)) in self._known_cards()):
             raise ValueError("Replacement binding requires a known former card and a newly selected card.")
         self.state.card_replacements[replacement] = previous
+        self.save()
+
+    def register_independent_card(self, suffix, labels, transactions):
+        """Admit a verified independent card without sharing a former card's import IDs."""
+        selected = {card_suffix(label) for label in labels}
+        if not re.fullmatch(r"[0-9]{4}", suffix) or suffix not in selected:
+            raise ValueError("Independent registration requires a currently selected card.")
+        source = card_identity(suffix)
+        if source in self._known_cards() or suffix in self.state.card_replacements:
+            raise ValueError("Independent registration requires a new card identity.")
+
+        active = {card_identity(self._original_suffix(label)) for label in selected}
+        retired_ids = set()
+        for identity in self.state.imported_transaction_ids + self.state.replay_transaction_ids:
+            base, separator, owner = identity.rpartition(":")
+            if separator:
+                if owner not in active:
+                    retired_ids.add(base)
+            else:
+                # Older IDs may carry a last-four suffix, but may lack card ownership entirely.
+                retired_ids.add(identity)
+                if identity.count("_") >= 2:
+                    retired_ids.add(identity.rsplit("_", 1)[0])
+        retired_keys = set()
+        keys = (self.state.imported_settle_keys or []) + self.state.unresolved_legacy_keys
+        for key in keys:
+            owner, separator, body = key.partition("@")
+            if not separator:
+                digits, _, body = key.partition("|")
+                owner = card_identity(digits)
+            if owner not in active:
+                retired_keys.add(body)
+
+        for tx in transactions:
+            if tx.source_card == source and (tx.legacy_transaction_id in retired_ids
+                                             or settle_key(tx).partition("@")[2] in retired_keys):
+                raise ValueError("The selected card overlaps prior history. Verify a replacement binding instead.")
+        self.state.card_sources = sorted(set(self.state.card_sources) | {source})
         self.save()
 
     def _resolve_legacy_sources(self, transactions):

@@ -164,6 +164,22 @@ def bind_card_replacement(ctx, previous_suffix, replacement_suffix):
     click.echo("Recorded the verified card replacement in local state.")
 
 
+@cli.command("register-independent-card")
+@click.option("--suffix", required=True, help="Suffix of the independently verified card.")
+@click.pass_context
+def register_independent_card(ctx, suffix):
+    """Register a new card after checking its complete export for overlap."""
+    try:
+        config = Config.from_env(ctx.obj["env_file"])
+        tracker = TransactionTracker()
+        tracker.check_destination(config.ynab_budget_id, config.ynab_account_id)
+        transactions, labels = fetch_transactions(config)
+        tracker.register_independent_card(suffix, labels, transactions)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("Registered the independently verified card in local state.")
+
+
 @cli.command()
 @click.option("--include-replays", is_flag=True, help="Include historical replay candidates for review.")
 @click.option("--already-accounted", metavar="TOKEN",
@@ -313,11 +329,11 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
             sys.exit(1)
 
         print_status("Successfully connected to YNAB!", "success")
-        unverified = ynab.unverified_legacy_replays(new_transactions)
-        if unverified:
-            tracker.legacy_identity_holds.update(unverified)
-            to_create = [tx for tx in to_create if tx.transaction_id not in unverified]
-            new_transactions = [tx for tx in new_transactions if tx.transaction_id not in unverified]
+        # Internal transfers never went to YNAB, so only plan the external legs.
+        plan = ynab.plan_sync(to_create)
+        if plan.legacy_holds:
+            tracker.legacy_identity_holds.update(plan.legacy_holds)
+            new_transactions = [tx for tx in new_transactions if tx.transaction_id not in plan.legacy_holds]
             if not new_transactions:
                 require_no_holds(tracker, transfer_holds)
 
@@ -326,22 +342,21 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
                 print_status(f"Found {len(resettled)} pending charges already imported under a different description.",
                              "info")
             # Read-only: shows which transfers the bank feed already brought into YNAB.
-            plan = ynab.plan_sync(to_create) if to_create else None
-            for link in (plan.links if plan else []):
+            for link in plan.links:
                 print_status(f"Would link {link.new.date} {link.new.amount / 1000:,.2f} transfer to the "
                              f"existing YNAB transaction dated {link.existing['date']}", "info")
-            for link in (plan.links if plan else []):
+            for link in plan.links:
                 if link.untagged:
                     print_status(f"Memo on the {link.existing['date']} transfer is too full for the link tag; "
                                  "its link would be saved in local sync state", "warning")
-            print_status(f"Would create {len(plan.to_create) if plan else 0} transactions", "info")
+            print_status(f"Would create {len(plan.to_create)} transactions", "info")
             print_status("Dry run mode - no changes made", "warning")
             require_no_holds(tracker, transfer_holds)
             return
 
         # Sync transactions
         print_status("Syncing transactions to YNAB...", "info")
-        created, duplicates, linked = ynab.sync_famzoo_transactions(to_create)
+        created, duplicates, linked = ynab.apply_sync_plan(plan)
 
         # Persist verified settlements and imports together, after YNAB acknowledges the batch.
         tracker.mark_imported(resettled, resettled=True, persist=False)

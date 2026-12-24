@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+import re
 from typing import Optional
 import hashlib
 
@@ -222,43 +223,32 @@ class YNABClient:
                 import_id=import_id,
             )
 
-    def unverified_legacy_replays(self, transactions):
-        """A historical alias may have been recorded without creating its own YNAB row."""
-        legacy = [tx for tx in transactions if tx.use_legacy_import_id]
-        if not legacy:
-            return set()
-        earliest = min(tx.date.date() for tx in legacy)
-        rows = self.get_account_transactions(earliest - timedelta(days=MATCH_WINDOW_DAYS))
-        imported = {row.get("import_id") for row in rows if not row.get("deleted")}
-        return {tx.transaction_id for tx in legacy
-                if self.famzoo_to_ynab(tx).import_id not in imported}
-
     def plan_sync(self, famzoo_transactions: list[FamZooTransaction]) -> "SyncPlan":
-        """Decide what to create and which transfers YNAB already has (read-only)."""
-        if self.transfer_account_id:
+        """Plan creates and links from one snapshot, including exact legacy replay evidence."""
+        if famzoo_transactions and self.transfer_account_id:
             self.resolve_transfer_payee()
         ynab_transactions = [self.famzoo_to_ynab(tx) for tx in famzoo_transactions]
-        transfers = [t for t in ynab_transactions if t.is_transfer]
-        if not transfers:
+        legacy_ids = [(ynab_tx.import_id, tx.transaction_id)
+                      for tx, ynab_tx in zip(famzoo_transactions, ynab_transactions) if tx.use_legacy_import_id]
+        legacy = dict(legacy_ids)
+        if len(legacy) != len(legacy_ids):
+            raise ValueError("Multiple transactions share a YNAB import ID. Review them before syncing.")
+        relevant = [tx for tx in ynab_transactions if tx.is_transfer or tx.import_id in legacy]
+        if not relevant:
             return SyncPlan(to_create=ynab_transactions)
-        earliest = min(date.fromisoformat(t.date) for t in transfers)
+        earliest = min(date.fromisoformat(tx.date) for tx in relevant)
         existing = self.get_account_transactions(earliest - timedelta(days=MATCH_WINDOW_DAYS))
-        return plan_transfer_links(ynab_transactions, existing, self.transfer_account_id, self.untagged_transfer_claims)
+        return plan_transfer_links(ynab_transactions, existing, self.transfer_account_id,
+                                   self.untagged_transfer_claims, legacy)
 
-    def sync_famzoo_transactions(
-        self, famzoo_transactions: list[FamZooTransaction]
-    ) -> tuple[int, int, int]:
-        """
-        Sync FamZoo transactions to YNAB.
+    def sync_famzoo_transactions(self, famzoo_transactions: list[FamZooTransaction]) -> tuple[int, int, int]:
+        plan = self.plan_sync(famzoo_transactions)
+        if plan.legacy_holds:
+            raise ValueError("Historical replay requires exact YNAB evidence.")
+        return self.apply_sync_plan(plan)
 
-        Returns:
-            Tuple of (created_count, duplicate_count, linked_count)
-        """
-        if not famzoo_transactions:
-            return 0, 0, 0
-
-        plan = self.last_plan = self.plan_sync(famzoo_transactions)
-
+    def apply_sync_plan(self, plan: "SyncPlan") -> tuple[int, int, int]:
+        self.last_plan = plan
         if len({tx.import_id for tx in plan.to_create}) != len(plan.to_create):
             raise ValueError("Multiple transactions share a YNAB import ID. Review them before syncing.")
 
@@ -294,7 +284,7 @@ class TransferLink:
         same row and keeps re-runs from claiming it twice.
         """
         memo = self.existing.get("memo") or ""
-        if self.new.import_id in memo:
+        if f"[{self.new.import_id}]" in memo:
             return None  # linked on an earlier run
         tag = f"[{self.new.import_id}]"
         body = {"id": self.existing["id"]}
@@ -313,13 +303,14 @@ class TransferLink:
     def untagged(self) -> bool:
         """True when the memo is too full to hold the link tag (the row is still claimed)."""
         memo = self.existing.get("memo") or ""
-        return bool(memo) and self.new.import_id not in memo and len(memo) + 1 + len(f"[{self.new.import_id}]") > MEMO_LIMIT
+        return bool(memo) and f"[{self.new.import_id}]" not in memo and len(memo) + 1 + len(f"[{self.new.import_id}]") > MEMO_LIMIT
 
 
 @dataclass
 class SyncPlan:
     to_create: list[YNABTransaction]
     links: list[TransferLink] = field(default_factory=list)
+    legacy_holds: set[str] = field(default_factory=set)
 
     def updates(self) -> list[dict]:
         return [u for u in (link.update() for link in self.links) if u]
@@ -332,6 +323,7 @@ def _is_famzoo_linked(existing: dict) -> bool:
 def plan_transfer_links(
     ynab_transactions: list[YNABTransaction], existing: list[dict], transfer_account_id: Optional[str],
     untagged_transfer_claims: Optional[dict[str, str]] = None,
+    legacy_replays: Optional[dict[str, str]] = None,
 ) -> SyncPlan:
     """Pair FamZoo transfers with transfers already in the FamZoo account.
 
@@ -347,20 +339,36 @@ def plan_transfer_links(
     so equal transfers a few days apart never strand one another.
     """
     claims = untagged_transfer_claims or {}
+    legacy = legacy_replays or {}
     live = [e for e in existing if not e.get("deleted")]
     present_ids = {e.get("import_id") for e in live if e.get("import_id")}
-    links, linked = [], set()
+    links, linked, held = [], set(), set()
     pending = []
+    evidence = {}
+    for row in live:
+        tags = set(re.findall(r"\[(FZYN:[^\[\]]+)\]", row.get("memo") or ""))
+        if row.get("id") in claims:
+            tags.add(claims[row["id"]])
+        evidence[row.get("id")] = tags
     for tx in ynab_transactions:
-        if not tx.is_transfer or not transfer_account_id or tx.import_id in present_ids:
-            continue  # not a transfer, or YNAB's import_id dedup already covers it
-        already = next((e for e in live if tx.import_id in (e.get("memo") or "")
-                        or claims.get(e["id"]) == tx.import_id), None)
-        if already:
-            links.append(TransferLink(tx, already))  # claimed on an earlier run
+        if tx.import_id in present_ids:
+            continue  # YNAB's import_id dedup covers it
+        matches = []
+        if tx.is_transfer and transfer_account_id:
+            matches = [e for e in live
+                       if e.get("transfer_account_id") == transfer_account_id
+                       and e.get("amount") == tx.amount
+                       and evidence[e.get("id")] == {tx.import_id}]
+        if len(matches) == 1:
+            already = matches[0]
+            links.append(TransferLink(tx, already))
             linked.add(id(tx))
             live = [e for e in live if e["id"] != already["id"]]
-        else:
+        elif tx.import_id in legacy:
+            held.add(legacy[tx.import_id])
+        elif tx.is_transfer and transfer_account_id:
+            if any(tx.import_id in tags for tags in evidence.values()):
+                raise ValueError("Existing YNAB transfer link evidence is ambiguous.")
             pending.append(tx)
 
     candidates = []  # (pending index, live index, day gap)
@@ -378,8 +386,8 @@ def plan_transfer_links(
         links.append(TransferLink(pending[i], live[j]))
         linked.add(id(pending[i]))
 
-    to_create = [tx for tx in ynab_transactions if id(tx) not in linked]
-    return SyncPlan(to_create=to_create, links=links)
+    to_create = [tx for tx in ynab_transactions if id(tx) not in linked and legacy.get(tx.import_id) not in held]
+    return SyncPlan(to_create=to_create, links=links, legacy_holds=held)
 
 
 def _match(edges: list[tuple[int, int, int]]) -> list[tuple[int, int]]:

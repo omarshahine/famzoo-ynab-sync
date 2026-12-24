@@ -17,7 +17,7 @@ from sync_receipt import prepare_directory, utc_now, write_receipt
 
 SYNC_SECONDS = 300
 KILL_GRACE_SECONDS = 3
-NETWORK_COMMANDS = {"bind-card-replacement", "bind-destination", "reconcile-legacy", "sync", "status", "list-budgets", "list-accounts", "skip", "test-famzoo"}
+NETWORK_COMMANDS = {"bind-card-replacement", "bind-destination", "reconcile-legacy", "register-independent-card", "sync", "status", "list-budgets", "list-accounts", "skip", "test-famzoo"}
 CONFIG_NAMES = (
     r"FAMZOO_(?:FAMILY_NAME|MEMBER_NAME|PASSWORD|ACCOUNT_NAME)|"
     r"YNAB_(?:API_TOKEN|BUDGET_ID|ACCOUNT_ID)"
@@ -32,6 +32,7 @@ SAFE_ERRORS = re.compile(
     r"Invalid YNAB API token\.|YNAB budget or account not found\.|"
     r"Failed to connect to YNAB\. Check your API token and budget ID\.|"
     r"YNAB did not acknowledge every submitted import ID\. The write outcome is unknown\.|"
+    r"Existing YNAB transfer link evidence is ambiguous\.|"
     r"Multiple transactions share a YNAB import ID\. Review them before syncing\."
 )
 SAFE_PROGRESS = re.compile(
@@ -40,7 +41,7 @@ SAFE_PROGRESS = re.compile(
     r"FamZoo (?:sign-in page|sign-in|transactions page|filtered transactions page|spreadsheet download) "
     r"(?:timed out|request failed|failed \(HTTP \d+\))\.|"
     r"FamZoo sign-in (?:page is missing its session field|returned an unexpected response|did not return a valid session URL)\.|"
-    r"FamZoo card selection changed\. Verify and bind the replacement before syncing\.|"
+    r"FamZoo card selection changed\. Verify and bind the replacement or register an independent card before syncing\.|"
     r"A configured FamZoo card does not have a unique four-digit suffix\.|"
     r"No FamZoo account is configured\.|FamZoo refused sign-in\.|A configured FamZoo account matched \d+ accounts \(expected one\)\.|"
     r"FamZoo did not confirm (?:the requested account|both requested dates)\.|"

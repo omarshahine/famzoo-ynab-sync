@@ -1,12 +1,17 @@
 import contextlib
 import io
+import json
 import os
 import sys
+import stat
 import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import sync_job
+import sync_receipt
 
 
 class SyncJobTests(unittest.TestCase):
@@ -29,16 +34,7 @@ time.sleep(60)
         self.assertIn("Exceeded the 1-second limit", output.getvalue())
         self.assertNotIn("synthetic-secret", output.getvalue())
 
-    def test_timeout_notification_never_claims_success(self):
-        with patch("sync_job.subprocess.run") as run:
-            run.return_value.stdout = "FamZoo Notification\n"
-            sync_job.notify(124, {"Created": "Created 1 new transactions in YNAB"})
-        self.assertEqual(run.call_count, 2)
-        self.assertIn("Timed out", run.call_args.kwargs["input"])
-        self.assertNotIn("Created", run.call_args.kwargs["input"])
-
-
-    def test_error_logging_and_notifications_keep_only_safe_reasons(self):
+    def test_error_logging_keeps_only_safe_reasons(self):
         errors = (
             "Held 2 ambiguous settled purchases for review; Held 1 unverified transfer legs for review",
             "Invalid YNAB API token.",
@@ -52,14 +48,10 @@ time.sleep(60)
             with self.subTest(error=error), contextlib.redirect_stdout(io.StringIO()) as log:
                 command = [sys.executable, "-c", f"print('[ERROR] ' + {error!r}); raise SystemExit(1)"]
                 code, results = sync_job.run_cli(command, {}, scheduled=True)
-                with patch("sync_job.subprocess.run") as shortcut:
-                    shortcut.return_value.stdout = "FamZoo Notification\n"
-                    sync_job.notify(code, results)
-                payload = shortcut.call_args.kwargs["input"]
+                self.assertEqual((code, results), (1, {}))
                 expected = "Error details withheld." if error.startswith("private") else error
                 self.assertIn(expected, log.getvalue())
-                self.assertIn(expected, payload)
-                self.assertNotIn("synthetic-payee", log.getvalue() + payload)
+                self.assertNotIn("synthetic-payee", log.getvalue())
 
 
 class WrapperMainTests(unittest.TestCase):
@@ -72,8 +64,9 @@ class WrapperMainTests(unittest.TestCase):
         output = contextlib.redirect_stdout(io.StringIO())
         self.output = output.__enter__()
         self.addCleanup(output.__exit__, None, None, None)
+        self.state = Path(directory.name) / "local-state"
         for replacement in (patch.object(sync_job, "run_cli", return_value=(0, {})),
-                            patch.object(sync_job, "notify"),
+                            patch.object(sync_receipt, "state_directory", return_value=self.state),
                             patch.object(sync_job.shutil, "which", return_value="/mock/with-secrets")):
             mock = replacement.start()
             self.addCleanup(replacement.stop)
@@ -94,7 +87,18 @@ class WrapperMainTests(unittest.TestCase):
         self.assertEqual(command[-1], "sync")
         self.assertEqual(env, {"PATH": "/mock", "NO_COLOR": "1"})
         self.assertEqual(os.environ["YNAB_API_TOKEN"], "test-inherited-token")
-        self.notify.assert_called_once_with(0, {})
+        self.assertEqual(self.receipt()["trigger"], "scheduled")
+        self.assertEqual(self.receipt()["status"], "success")
+
+    def test_bind_destination_uses_the_exact_scoped_helper(self):
+        os.environ.pop("YNAB_API_KEY")
+        os.environ.pop("FAMZOO_PASSWORD")
+        self.assertEqual(sync_job.main(["bind-destination", "--budget-id", "dummy", "--account-id", "dummy"]), 0)
+        command, env, scheduled = self.run_cli.call_args.args
+        self.assertFalse(scheduled)
+        self.assertEqual(command[:4], ["/mock/with-secrets", "FAMZOO_PASSWORD", "YNAB_API_KEY", "--"])
+        self.assertEqual(env, {"PATH": "/mock", "NO_COLOR": "1"})
+        self.assertFalse(self.state.exists())
 
     def test_legacy_key_maps_to_child_environment_without_helper(self):
         self.which.return_value = None
@@ -113,33 +117,111 @@ class WrapperMainTests(unittest.TestCase):
         self.assertEqual(sync_job.main(["--scheduled", "skip"]), 2)
         self.assertEqual(sync_job.main(["--scheduled", "sync"]), 1)
         self.run_cli.assert_not_called()
-        self.notify.assert_called_once_with(1, {"error": "with-secrets is unavailable."})
+        self.assertEqual(self.receipt()["error_code"], "missing_secrets_helper")
 
-    def test_setup_start_and_cleanup_failures_notify_without_raw_details(self):
-        self.assertEqual(sync_job.main(["--missing-venv"]), 1)
-        self.notify.assert_called_with(1, {"error": "Virtual environment not found. Install the project dependencies."})
+    def receipt(self, name="last-run.json"):
+        return json.loads((self.state / name).read_text())
+
+    def test_setup_start_and_cleanup_failures_record_codes_without_raw_details(self):
+        self.assertEqual(sync_job.main(["--missing-venv", "--scheduled", "sync"]), 1)
+        self.assertEqual(self.receipt()["error_code"], "missing_venv")
         with patch("sync_job.open", side_effect=OSError("private path")):
             self.assertEqual(sync_job.main(["--scheduled", "sync"]), 1)
-        self.notify.assert_called_with(1, {"error": "Could not open the sync lock."})
+        self.assertEqual(self.receipt()["error_code"], "lock_setup")
         for failure in (OSError("private process"), sync_job.subprocess.TimeoutExpired(["private"], 1)):
             with self.subTest(failure=type(failure)):
                 self.run_cli.side_effect = failure
                 self.assertEqual(sync_job.main(["--scheduled", "sync"]), 1)
-                self.notify.assert_called_with(1, {"error": "Could not start the command or finish process cleanup."})
+                self.assertEqual(self.receipt()["error_code"], "process_failure")
         self.assertNotIn("private", self.output.getvalue())
+        self.assertNotIn("private", (self.state / "last-run.json").read_text())
 
-    def test_lock_contention_exits_75_without_running_cli(self):
-        with open(".famzoo-sync.lock", "a") as lock:
-            sync_job.fcntl.flock(lock, sync_job.fcntl.LOCK_EX | sync_job.fcntl.LOCK_NB)
-            self.assertEqual(sync_job.main(["--scheduled", "sync"]), 75)
-        self.run_cli.assert_not_called()
-        self.notify.assert_not_called()
+    def test_lock_contention_has_own_marker_and_preserves_real_result(self):
+        self.assertEqual(sync_job.main(["--scheduled", "sync"]), 0)
+        original = (self.state / "last-run.json").read_bytes()
+        for lock_path in (Path(".famzoo-sync.lock"), self.state / "receipt.lock"):
+            with self.subTest(lock=lock_path.name), lock_path.open("a") as lock:
+                sync_job.fcntl.flock(lock, sync_job.fcntl.LOCK_EX | sync_job.fcntl.LOCK_NB)
+                self.assertEqual(sync_job.main(["--scheduled", "sync"]), 75)
+                self.assertEqual(self.receipt("last-skip.json")["status"], "skipped")
+                self.assertEqual(self.receipt("last-skip.json")["error_code"], "lock_held")
+                self.assertEqual((self.state / "last-run.json").read_bytes(), original)
+        self.run_cli.assert_called_once()
         self.assertIn("Skipped", self.output.getvalue())
+        snapshot = sync_receipt.status_snapshot()
+        self.assertEqual(snapshot["run"]["status"], "success")
+        self.assertEqual(snapshot["skip"]["status"], "skipped")
 
-    def test_normal_and_signal_exit_codes_are_forwarded(self):
-        for child, expected in [(0, 0), (4, 4), (124, 124), (-15, 143)]:
+    def test_terminal_statuses_and_exit_codes(self):
+        for child, expected, status, error in (
+            (0, 0, "success", None), (4, 4, "failure", "command_failed"),
+            (124, 124, "timeout", "watchdog_timeout"), (-15, 143, "interrupted", "interrupted"),
+            (130, 130, "interrupted", "interrupted"),
+        ):
             with self.subTest(child=child):
-                results = {"error": "Invalid YNAB API token."}
-                self.run_cli.return_value = child, results
+                self.run_cli.return_value = child, {"created": 3, "linked": 0, "duplicates": 9999999,
+                                                   "payee": "synthetic-private", "error": "raw details"}
                 self.assertEqual(sync_job.main(["--scheduled", "sync"]), expected)
-                self.notify.assert_called_with(expected, results)
+                receipt = self.receipt()
+                self.assertEqual((receipt["status"], receipt["exit_code"], receipt["error_code"]),
+                                 (status, expected, error))
+                self.assertEqual(receipt["counts"], {"created": 3, "linked": 0} if child == 0 else {})
+                self.assertLessEqual(datetime.fromisoformat(receipt["started_at"]),
+                                     datetime.fromisoformat(receipt["finished_at"]))
+                self.assertNotIn("synthetic-private", json.dumps(receipt))
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.state / "last-run.json").stat().st_mode), 0o600)
+
+    def test_dry_run_help_and_other_commands_leave_receipts_untouched(self):
+        self.assertEqual(sync_job.main(["sync"]), 0)
+        original = (self.state / "last-run.json").read_bytes()
+        for args in (["sync", "--dry-run"], ["--env-file", "dummy", "sync", "--dry-run"],
+                     ["status"], ["sync", "--help"], ["test-famzoo"]):
+            with self.subTest(args=args):
+                self.run_cli.return_value = 1, {}
+                self.assertEqual(sync_job.main(args), 1)
+                self.assertEqual((self.state / "last-run.json").read_bytes(), original)
+        self.assertFalse((self.state / "last-skip.json").exists())
+
+    def test_abrupt_stop_leaves_running_receipt_that_ages_to_stale(self):
+        self.run_cli.side_effect = SystemExit(137)
+        with self.assertRaises(SystemExit):
+            sync_job.main(["--scheduled", "sync"])
+        original = (self.state / "last-run.json").read_bytes()
+        receipt = self.receipt()
+        started = datetime.fromisoformat(receipt["started_at"])
+        self.assertIsNone(receipt["finished_at"])
+        self.assertEqual(sync_receipt.completion_status(receipt, started), "running")
+        self.assertEqual(sync_receipt.completion_status(receipt, started + timedelta(minutes=6)),
+                         "stale_or_interrupted")
+        self.assertEqual(sync_receipt.status_snapshot(started + timedelta(minutes=6))["run"]["status"],
+                         "stale_or_interrupted")
+        self.assertEqual((self.state / "last-run.json").read_bytes(), original)
+
+    def test_status_read_is_side_effect_free_when_receipts_are_missing(self):
+        self.assertEqual(sync_receipt.status_snapshot(), {
+            "run": {"status": "missing", "receipt": None},
+            "skip": {"status": "missing", "receipt": None},
+        })
+        self.assertFalse(self.state.exists())
+        self.run_cli.assert_not_called()
+
+    def test_status_reader_excludes_unknown_fields_and_handles_bad_receipts(self):
+        self.assertEqual(sync_job.main(["--scheduled", "sync"]), 0)
+        path = self.state / "last-run.json"
+        receipt = self.receipt()
+        receipt["unknown"] = "synthetic-private"
+        receipt["counts"]["synthetic-private"] = 3
+        path.write_text(json.dumps(receipt))
+        self.assertNotIn("synthetic-private", json.dumps(sync_receipt.status_snapshot()))
+        path.write_text("malformed")
+        self.assertEqual(sync_receipt.status_snapshot()["run"], {"status": "unreadable", "receipt": None})
+
+    def test_atomic_replacement_failure_keeps_previous_result(self):
+        self.assertEqual(sync_job.main(["--scheduled", "sync"]), 0)
+        original = (self.state / "last-run.json").read_bytes()
+        with patch.object(sync_receipt.os, "replace", side_effect=OSError("synthetic error")):
+            self.assertEqual(sync_job.main(["--scheduled", "sync"]), 1)
+        self.assertEqual((self.state / "last-run.json").read_bytes(), original)
+        self.assertEqual({path.name for path in self.state.iterdir()}, {"last-run.json", "receipt.lock"})
+        self.run_cli.assert_called_once()

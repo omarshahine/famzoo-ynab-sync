@@ -9,6 +9,7 @@ import warnings
 # Suppress urllib3 warning about LibreSSL on macOS
 warnings.filterwarnings("ignore", message="urllib3 v2 only supports OpenSSL")
 
+import hashlib
 import sys
 from collections import Counter
 from datetime import datetime, timedelta
@@ -80,6 +81,10 @@ def fetch_transactions(config, since_date=None, max_pages=5):
             if matches[0] not in selected:
                 selected.append(matches[0])
 
+        if any(len(card_suffix(label)) != 4 or suffix_counts[card_suffix(label)] != 1
+               for _, label in selected):
+            raise ValueError("A configured FamZoo card does not have a unique four-digit suffix.")
+
         for index, account in enumerate(selected, start=1):
             print_status(f"Downloading FamZoo export {index} of {len(selected)}...", "info")
             txs = famzoo.get_transactions(account, start_date=since_date, end_date=end_date)
@@ -88,7 +93,7 @@ def fetch_transactions(config, since_date=None, max_pages=5):
             print_status(f"FamZoo export {index} returned {len(txs)} transactions.", "info")
             suffix = card_suffix(label)
             for tx in txs:
-                tx.identify_source(account[0], len(suffix) == 4 and suffix_counts[suffix] == 1)
+                tx.identify_source(suffix, legacy_card_unique=True)
             merged.extend(txs)
     return merged, labels
 
@@ -140,6 +145,35 @@ def bind_destination(ctx, budget_id, account_id):
     except (OSError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo("Local sync state is bound to the verified destination.")
+
+
+@cli.command()
+@click.option("--already-accounted", metavar="TOKEN",
+              help="Record a held purchase after verifying it is already accounted for.")
+@click.pass_context
+def reconcile_legacy(ctx, already_accounted):
+    """Review unresolved legacy purchases locally without contacting YNAB."""
+    try:
+        config = Config.from_env(ctx.obj["env_file"])
+        tracker = TransactionTracker(read_only=True)
+        tracker.check_destination(config.ynab_budget_id, config.ynab_account_id)
+        transactions, labels = fetch_transactions(config, tracker.get_first_sync_date())
+        tracker.split_new_transactions(transactions)
+        held = {hashlib.sha256(tx.transaction_id.encode()).hexdigest()[:24]: tx for tx in transactions
+                if tx.transaction_id in tracker.legacy_identity_holds}
+        if already_accounted is not None:
+            if already_accounted not in held:
+                raise ValueError("The reconciliation token does not match a current held purchase.")
+            tracker.read_only = False
+            tracker.mark_imported([held[already_accounted]], resettled=True)
+            click.echo("Recorded an already-accounted purchase in local state.")
+            return
+        for token, tx in held.items():
+            click.echo(f"{token} | card {labels.index(tx.account) + 1} | {tx.date:%Y-%m-%d} | "
+                       f"{tx.amount:.2f} | {payee_display(tx, set())}")
+        click.echo(f"Legacy purchases held for review: {len(held)}")
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @cli.command()

@@ -30,9 +30,9 @@ class SyncState:
     untagged_transfer_claims: dict[str, str] = field(default_factory=dict)
 
     legacy_card_owners: dict[str, str] = field(default_factory=dict)
-    legacy_owner_settle_keys: dict[str, str] = field(default_factory=dict)
     unresolved_legacy_keys: list[str] = field(default_factory=list)
     resettled_transaction_ids: list[str] = field(default_factory=list)
+    replay_transaction_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
@@ -51,9 +51,9 @@ class SyncState:
             destination=data.get("destination"),
             untagged_transfer_claims=data.get("untagged_transfer_claims", {}),
             legacy_card_owners=data.get("legacy_card_owners", {}),
-            legacy_owner_settle_keys=data.get("legacy_owner_settle_keys", {}),
             unresolved_legacy_keys=data.get("unresolved_legacy_keys", []),
             resettled_transaction_ids=data.get("resettled_transaction_ids", []),
+            replay_transaction_ids=data.get("replay_transaction_ids", []),
         )
 
     @classmethod
@@ -155,48 +155,49 @@ class TransactionTracker:
                 groups[tx.legacy_transaction_id].append(tx)
         changed = False
         ids = set(self.state.imported_transaction_ids)
+        historical_ids = ids | set(self.state.replay_transaction_ids)
         keys = Counter(self.state.imported_settle_keys or [])
         unresolved = set(self.state.unresolved_legacy_keys)
-        legacy_suffixes = {identity.rsplit("_", 1)[0] for identity in ids
+        legacy_suffixes = {identity.rsplit("_", 1)[0] for identity in historical_ids
                            if ":" not in identity and identity.count("_") == 2}
 
         evidence_uses = Counter(legacy_settle_key(tx) for known_id, candidates in groups.items()
-                                if known_id in ids and known_id not in self.state.legacy_card_owners
+                                if known_id in historical_ids and known_id not in self.state.legacy_card_owners
                                 for tx in candidates if tx.legacy_card_unique)
         for known_id, candidates in groups.items():
             # Old suffixed entries may have shared one YNAB ID. Do not assume
             # which cards were actually written, even when the old tracker has both.
             if known_id in legacy_suffixes:
                 for tx in candidates:
-                    self.legacy_identity_holds.add(tx.transaction_id)
-                    unresolved.add(legacy_settle_key(tx))
+                    if tx.transaction_id not in historical_ids:
+                        self.legacy_identity_holds.add(tx.transaction_id)
+                        unresolved.add(legacy_settle_key(tx))
                 continue
-            if known_id not in ids:
+            if known_id not in historical_ids:
                 continue
             owner = self.state.legacy_card_owners.get(known_id)
             if owner is None:
                 matches = [tx for tx in candidates if tx.legacy_card_unique
                            and keys[legacy_settle_key(tx)] == evidence_uses[legacy_settle_key(tx)] == 1]
                 # Scoped state already proves a distinct import, not ownership of an old one.
-                if len(matches) == 1 and matches[0].transaction_id not in ids:
+                if len(matches) == 1 and matches[0].transaction_id not in historical_ids:
                     tx = matches[0]
                     owner = self.state.legacy_card_owners[known_id] = tx.source_card
                     keys[legacy_settle_key(tx)] -= 1
-                    key = self.state.legacy_owner_settle_keys[known_id] = settle_key(tx)
-                    keys[key] += 1
+                    keys[settle_key(tx)] += 1
                     changed = True
             for tx in candidates:
                 if tx.source_card == owner:
                     tx.transaction_id = known_id
                     tx.use_legacy_import_id = True
-                elif owner is None and tx.transaction_id not in ids:
+                elif owner is None and tx.transaction_id not in historical_ids:
                     self.legacy_identity_holds.add(tx.transaction_id)
                     unresolved.add(legacy_settle_key(tx))
 
         # Older keys without an exact owner can describe a rewritten transaction.
         # Keep it out of both create and settlement updates until ownership is verified.
         for tx in transactions:
-            if (tx.source_card and not tx.use_legacy_import_id and tx.transaction_id not in ids
+            if (tx.source_card and not tx.use_legacy_import_id and tx.transaction_id not in historical_ids
                     and (keys[legacy_settle_key(tx)] or legacy_settle_key(tx) in unresolved)):
                 self.legacy_identity_holds.add(tx.transaction_id)
         if unresolved != set(self.state.unresolved_legacy_keys):
@@ -224,17 +225,23 @@ class TransactionTracker:
         """
         self._resolve_legacy_sources(transactions)
         ids = set(self.state.imported_transaction_ids)
+        replay = set(self.state.replay_transaction_ids)
+        resettled_ids = set(self.state.resettled_transaction_ids)
+        accounted = ids | replay
         if self.state.imported_settle_keys is None:
             # First run with settle keys: seed from what's already imported.
-            self.state.imported_settle_keys = [settle_key(tx) for tx in transactions if tx.transaction_id in ids]
+            self.state.imported_settle_keys = [settle_key(tx) for tx in transactions if tx.transaction_id in accounted]
             self.save()
         imported = Counter(self.state.imported_settle_keys)
-        known = Counter(settle_key(tx) for tx in transactions if tx.transaction_id in ids)
-        unseen = Counter(settle_key(tx) for tx in transactions if tx.transaction_id not in ids)
+        known = Counter(settle_key(tx) for tx in transactions if tx.transaction_id in accounted)
+        unseen = Counter(settle_key(tx) for tx in transactions if tx.transaction_id not in accounted)
         self.settlement_holds.clear()
         new, resettled = [], []
         for tx in transactions:
             if tx.transaction_id in ids or tx.transaction_id in self.legacy_identity_holds:
+                continue
+            if tx.transaction_id in replay:
+                (resettled if tx.transaction_id in resettled_ids else new).append(tx)
                 continue
             key = settle_key(tx)
             remaining = max(0, imported[key] - known[key])
@@ -271,11 +278,19 @@ class TransactionTracker:
                 known_ids.add(tx.transaction_id)
                 new_transactions.append(tx)
                 self.state.imported_transaction_ids.append(tx.transaction_id)
+        replay = set(self.state.replay_transaction_ids)
+        added = {tx.transaction_id for tx in new_transactions}
+        if replay & added:
+            self.state.replay_transaction_ids = [identity for identity in self.state.replay_transaction_ids
+                                                 if identity not in added]
         if not resettled:
-            self.state.imported_settle_keys.extend(settle_key(tx) for tx in new_transactions)
+            self.state.imported_settle_keys.extend(settle_key(tx) for tx in new_transactions
+                                                  if tx.transaction_id not in replay)
 
         if resettled:
-            self.state.resettled_transaction_ids.extend(tx.transaction_id for tx in new_transactions)
+            previously_resettled = set(self.state.resettled_transaction_ids)
+            self.state.resettled_transaction_ids.extend(tx.transaction_id for tx in new_transactions
+                                                        if tx.transaction_id not in previously_resettled)
 
         # Update last transaction date
         latest = max(transactions, key=lambda tx: tx.date)
@@ -327,19 +342,13 @@ class TransactionTracker:
         previous = self.state
         self.state = SyncState.empty()
         self.state.destination = previous.destination
-        # A replay still needs the old IDs and card evidence. Losing either
-        # could turn a historical purchase into a new card-scoped import.
+        self.state.first_sync_date = previous.first_sync_date
+        self.state.untagged_transfer_claims = previous.untagged_transfer_claims
         self.state.legacy_card_owners = previous.legacy_card_owners
-        self.state.legacy_owner_settle_keys = previous.legacy_owner_settle_keys
         self.state.unresolved_legacy_keys = previous.unresolved_legacy_keys
         self.state.resettled_transaction_ids = previous.resettled_transaction_ids
-        resettled = set(previous.resettled_transaction_ids)
-        self.state.imported_transaction_ids = [
-            identity for identity in previous.imported_transaction_ids
-            if ":" not in identity or identity in resettled
-        ]
-        if previous.imported_settle_keys is not None:
-            self.state.imported_settle_keys = [
-                key for key in previous.imported_settle_keys if "@" not in key.split("|", 1)[0]
-            ] + list(previous.legacy_owner_settle_keys.values())
+        self.state.imported_settle_keys = previous.imported_settle_keys
+        self.state.replay_transaction_ids = list(dict.fromkeys(
+            previous.replay_transaction_ids + previous.imported_transaction_ids
+        ))
         self.save()

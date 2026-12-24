@@ -68,11 +68,11 @@ def response(content, media="text/html", status=200):
     return reply
 
 
-def page(selected="1", start=START, end=END, action=ACTION, rows="1000"):
+def page(selected="1", start=START, end=END, action=ACTION, rows="1000", first_id="1", second_label="2222"):
     return response(
         '<select id="P17_ACCOUNTS">'
-        f'<option value="1" {"selected" if selected == "1" else ""}>Test card 1111</option>'
-        f'<option value="2" {"selected" if selected == "2" else ""}>Test card 2222</option>'
+        f'<option value="{first_id}" {"selected" if selected == first_id else ""}>Test card 1111</option>'
+        f'<option value="2" {"selected" if selected == "2" else ""}>Test card {second_label}</option>'
         '</select>'
         f'<input id="P17_START_DATE_input" value="{start}">'
         f'<input id="P17_END_DATE_input" value="{end}">'
@@ -235,3 +235,28 @@ class HTTPSExportTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     scraper.get_transactions(("1", "Test card 1111"), first, last)
                 self.assertEqual(http.call_count, budget * 2)
+
+
+    def test_source_identity_survives_provider_option_churn(self):
+        self.config.famzoo_account_names = ["1111"]
+        identities = []
+        for provider_id in ("1", "rotated-option"):
+            with patch("requests.Session.request", side_effect=[
+                self.login_page, self.signin, page(first_id=provider_id),
+                page(first_id=provider_id, selected=provider_id), response(CSV, "text/csv"),
+            ]) as http:
+                [tx], _ = fetch_transactions(self.config, self.start)
+            identities.append((tx.source_card, tx.transaction_id))
+            self.assertIn(f":{provider_id},", http.call_args_list[3].args[1])
+        self.assertEqual(identities[0], identities[1])
+
+    def test_duplicate_suffix_fails_before_any_export(self):
+        # Account name may disambiguate a label, but cannot make a masked key unique.
+        self.config.famzoo_account_names = ["primary"]
+        discovery = response('<select id="P17_ACCOUNTS">'
+                             '<option value="1">Primary 1111</option>'
+                             '<option value="2">Secondary 1111</option></select>')
+        with patch("requests.Session.request", side_effect=[self.login_page, self.signin, discovery]) as http:
+            with self.assertRaisesRegex(ValueError, "unique four-digit suffix"):
+                fetch_transactions(self.config, self.start)
+        self.assertEqual(http.call_count, 3)

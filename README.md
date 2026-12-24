@@ -180,7 +180,7 @@ Test FamZoo connection and fetch transactions without syncing.
 
 ### `reset`
 
-Reset the sync tracking state (will re-sync all transactions on next run).
+Reset active tracking so the next run replays the saved history window with its original import IDs.
 
 ## Automation
 
@@ -199,14 +199,12 @@ is discarded and its inclusive date range is split into two adjacent ranges.
 The sync stops without using partial results if a single day saturates, a range
 cannot be verified, or the request budget is exhausted. Scheduled output shows
 stage names, counts, and sanitized errors as they happen. The CLI gets
-five minutes, followed by a short process cleanup window and a bounded
-notification attempt. A timeout exits nonzero without retrying. If it occurs
+five minutes, followed by a short process cleanup window. A timeout exits nonzero without retrying. If it occurs
 during YNAB writes, reconcile the destination and local state before running
 the job again. For a lost create response, an unchanged transaction from the same
 destination and export is submitted with its original YNAB import ID, so YNAB can
 report it as already imported. Only one wrapper command can run in a state
-directory at a time. A competing wrapper exits 75 and logs an intentional skip
-without sending a second notification. For a machine move, stop the old agent and confirm it is idle before
+directory at a time. A competing wrapper exits 75 and records a separate skip. For a machine move, stop the old agent and confirm it is idle before
 copying its state and enabling the new agent.
 
 #### Installation
@@ -431,29 +429,50 @@ duplicates that can occur with sliding date windows. New import IDs include
 the source card identity so identical purchases on separate cards stay
 separate. Verified historical records keep their original IDs. The sync
 holds legacy records whose card ownership is ambiguous and reports the count
-for review. Reset preserves historical identity evidence to prevent duplicates.
+for review. Reset clears the active import list and preserves identity evidence
+so verified purchases replay with their original import IDs. Previously
+accounted-for settlement aliases remain local bookkeeping.
 
-## Notifications
+Card identity comes from the unique four-digit suffix of the card shown in FamZoo.
+The option value is only used to select the card in the current session.
+If the suffix is missing or shared, the sync stops. Verify the physical card
+and update the configured match to a FamZoo card with a unique suffix
+before running again.
 
-After each sync, `famzoo-sync.sh` sends a notification via the macOS Shortcuts app with a summary of what happened:
+To resolve a legacy hold, run `./famzoo-sync.sh reconcile-legacy` on the
+configured Studio checkout after cutover is authorized. Review the rows
+locally against the FamZoo statement and the destination ledger. Once you
+verify a purchase is already accounted for, run
+`./famzoo-sync.sh reconcile-legacy --already-accounted TOKEN` using the
+listed token. This records the decision only in local state. Leave an
+unconfirmed row held until you can reconcile it.
 
-| Scenario | Notification |
-|----------|-------------|
-| Transactions synced | `FamZoo Sync: Created N new transactions` |
-| Nothing new | `FamZoo Sync: No new transactions` |
-| Error | `FamZoo Sync Error: <sanitized reason or exit status>` |
+## Studio run reporting
 
-### Setup
+After the 08:00 run, Stu can run `venv/bin/python sync_receipt.py` at 08:10
+local time from the checkout. This read-only command reports the last real
+wrapper sync and the separate lock-contention marker. It works without
+credentials and does not invoke the sync CLI.
 
-The notification requires a macOS Shortcut called "FamZoo Notification". The Shortcut file is included in the repo.
+The wrapper atomically replaces `~/.local/state/famzoo-ynab-sync/last-run.json`.
+The directory is private and each receipt has mode `0600`. Schema version 1
+records `command` (`sync`), `trigger` (`scheduled` or `manual`), UTC
+`started_at` and nullable `finished_at`, `status`, nullable `exit_code`
+and `error_code`, and a map of available counts (`created`, `linked`, and
+`duplicates`). Dry runs, help, and other commands leave both receipts alone.
 
-To install it:
+The statuses are `running`, `success`, `failure`, `timeout`, and
+`interrupted`. An unfinished run older than six minutes reads as
+`stale_or_interrupted`. Missing and unreadable receipts are reported
+separately. Compare the start time with today's 08:00 Studio window before
+reporting a result as today's scheduled run. A manual receipt or a prior
+day's success does not establish that the scheduled run completed.
+`last-skip.json` records a lock-contended attempt with status `skipped`,
+exit code 75, and reason `lock_held`. It never replaces `last-run.json`.
 
-```bash
-open "FamZoo Notification.shortcut"
-```
-
-This opens the Shortcuts app and prompts you to add it. If the Shortcut is not installed, the sync script will print a warning with the install command.
+To exercise the reporting path without a sync or credentials, run
+`venv/bin/python -m unittest test_sync_job`. The tests create receipts in a
+temporary directory from synthetic outcomes.
 
 ## Files
 
@@ -464,8 +483,8 @@ This opens the Shortcuts app and prompts you to add it. If the Shortcut is not i
 - `config.py` - Configuration management
 - `payee.py` - Payee name normalization (customize merchant name mappings here)
 - `keychain.py` - macOS Keychain utilities for secret loading
-- `famzoo-sync.sh` - Shell wrapper for easy execution and notifications
-- `FamZoo Notification.shortcut` - macOS Shortcut for sync notifications
+- `famzoo-sync.sh` - Shell wrapper for the sync CLI
+- `sync_receipt.py` - Private status receipt and read-only reporting
 - `.famzoo_sync_state.json` - Sync state (auto-generated)
 
 ## License

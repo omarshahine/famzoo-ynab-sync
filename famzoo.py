@@ -15,7 +15,8 @@ from bs4 import BeautifulSoup
 
 
 def card_suffix(label: str) -> str:
-    return "".join(ch for ch in label if ch.isdigit())[-4:]
+    matches = re.findall(r"(?<![0-9])[0-9]{4}(?![0-9])", label)
+    return matches[0] if len(matches) == 1 else ""
 
 
 @dataclass
@@ -34,9 +35,9 @@ class FamZooTransaction:
     legacy_card_unique: bool = False
     use_legacy_import_id: bool = False
 
-    def identify_source(self, account_id: str, legacy_card_unique: bool):
+    def identify_source(self, card_identity: str, legacy_card_unique: bool):
         # Keep the legacy parser identity intact for migration and local export audits.
-        self.source_card = hashlib.sha256(account_id.encode()).hexdigest()[:24]
+        self.source_card = hashlib.sha256(card_identity.encode()).hexdigest()[:24]
         self.legacy_transaction_id = self.transaction_id
         self.transaction_id = f"{self.legacy_transaction_id}:{self.source_card}"
         self.legacy_card_unique = legacy_card_unique

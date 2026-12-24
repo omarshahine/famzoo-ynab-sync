@@ -518,7 +518,7 @@ class RequestDeadlineTests(unittest.TestCase):
                     owner = purchase("card-a", "Renamed 1111")
                     newcomer = purchase("card-b", "Example Card 2222")
                     tracker = TransactionTracker()
-                    self.assertEqual(tracker.split_new_transactions([owner, newcomer]), ([newcomer], []))
+                    self.assertEqual(tracker.split_new_transactions([owner, newcomer]), ([owner, newcomer], []))
                     self.assertEqual(client.famzoo_to_ynab(owner).import_id, historical_import_id)
 
     def test_retry_after_failed_legacy_seed_and_settlement_never_creates_old_charge(self):
@@ -559,6 +559,73 @@ class RequestDeadlineTests(unittest.TestCase):
                         self.assertIn("unverified legacy card identity", retry.output)
                     [row] = request.call_args.args[2]["transactions"]
                     self.assertEqual(row["import_id"], unrelated_id)
+
+
+    def test_reconcile_legacy_settlement_allows_following_sync_without_ynab_write(self):
+        pending = fz(19, -4, "TEST SHOP SEATTLE USA")
+        before_cutover = fz(19, -4, "TEST SHOP SEATTLE WA")
+        config = SimpleNamespace(famzoo_account_names=["synthetic-card"], ynab_account_id="synthetic-account",
+                                 ynab_budget_id="synthetic-budget")
+        runner = CliRunner()
+        with runner.isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions") as fetch, patch("main.YNABClient",
+                  side_effect=AssertionError("unexpected YNAB access")):
+            def fresh_fetch(*args):
+                from copy import deepcopy
+                tx = deepcopy(before_cutover)
+                tx.identify_source("1111", legacy_card_unique=True)
+                return [tx], [tx.account]
+
+            fetch.side_effect = fresh_fetch
+            tracker = TransactionTracker()
+            tracker.mark_imported([pending])
+            original = Path(tracker.state_file).read_bytes()
+            listing = runner.invoke(cli, ["reconcile-legacy"])
+            self.assertEqual(listing.exit_code, 0, listing.output)
+            self.assertEqual(Path(tracker.state_file).read_bytes(), original)
+            token = listing.output.split(" | ")[0]
+            invalid = runner.invoke(cli, ["reconcile-legacy", "--already-accounted", "wrong-token"])
+            self.assertEqual(invalid.exit_code, 1, invalid.output)
+            self.assertEqual(Path(tracker.state_file).read_bytes(), original)
+            resolved = runner.invoke(cli, ["reconcile-legacy", "--already-accounted", token])
+            self.assertEqual(resolved.exit_code, 0, resolved.output)
+            self.assertEqual(TransactionTracker().state.total_imported, 1)
+            result = runner.invoke(cli, ["sync"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("No new transactions", result.output)
+
+    def test_reset_replays_verified_legacy_id_and_accepts_original_duplicate_ack(self):
+        from copy import deepcopy
+
+        old = fz(20, -5, "SYNTHETIC PURCHASE")
+        receiver = YNABClient("synthetic-token", "synthetic-budget", "synthetic-account")
+        original_id = receiver.famzoo_to_ynab(old).import_id
+        config = SimpleNamespace(famzoo_account_names=["synthetic-card"], ynab_account_id="synthetic-account",
+                                 ynab_budget_id="synthetic-budget", ynab_api_token="synthetic-token",
+                                 ynab_transfer_account_id=None)
+        runner = CliRunner()
+        with runner.isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions") as fetch, patch.object(YNABClient, "_make_request",
+                 side_effect=[{"data": {}}, {"data": {"duplicate_import_ids": [original_id]}}]) as request:
+            tracker = TransactionTracker()
+            tracker.set_first_sync_date(datetime(2024, 1, 1))
+            tracker.mark_imported([old])
+
+            def fresh_fetch(*args):
+                item = deepcopy(old)
+                item.identify_source("1111", legacy_card_unique=True)
+                return [item], [item.account]
+
+            fetch.side_effect = fresh_fetch
+            self.assertEqual(runner.invoke(cli, ["reset", "--yes"]).exit_code, 0)
+            self.assertEqual(TransactionTracker().state.imported_transaction_ids, [])
+            self.assertEqual(TransactionTracker().state.first_sync_date, "2024-01-01")
+            result = runner.invoke(cli, ["sync"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("Skipped 1 duplicate transactions", result.output)
+            [row] = request.call_args.args[2]["transactions"]
+            self.assertEqual(row["import_id"], original_id)
+            self.assertEqual(TransactionTracker().state.replay_transaction_ids, [])
 
 
 if __name__ == "__main__":

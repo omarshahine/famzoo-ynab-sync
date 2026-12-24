@@ -40,14 +40,14 @@ CLI tool that syncs transactions from FamZoo prepaid cards to YNAB (You Need A B
 | `tracker.py` | Dedup tracker using `.famzoo_sync_state.json` (fixed floor date, transaction IDs) |
 | `config.py` | Loads config from env + `.env` |
 | `payee.py` | Payee name normalization and transfer detection |
-| `famzoo-sync.sh` | Shell wrapper: activates venv, runs CLI, sends notification via macOS Shortcuts |
+| `famzoo-sync.sh` | Shell wrapper: runs the venv CLI with private sync status receipts |
 
 ## Runtime
 
 - **Python**: 3.9+ (venv at `./venv/`)
 - **Daily automation**: launchd plist `com.famzoo-ynab-sync.plist` runs `famzoo-sync.sh sync`
 - **Logs**: `./logs/sync.log`
-- **Notifications**: `famzoo-sync.sh` pipes result messages to `shortcuts run "FamZoo Notification"`
+- **Reporting**: Stu can read private status with `venv/bin/python sync_receipt.py`
 
 ## Secrets
 
@@ -66,20 +66,9 @@ Non-secret config lives in `.env` (family name, member name, account name, budge
 - **CSV download**: Transactions are fetched via FamZoo's CSV export (not HTML scraping) for reliability.
 - **Transfer detection**: FamZoo transfers (e.g., "Transfer from Family for Child:") are converted to proper YNAB transfers when `YNAB_TRANSFER_ACCOUNT_ID` is configured.
 - **Bank-feed-first transfers**: Before creating a transfer, `ynab.plan_transfer_links` looks for a transfer already in the FamZoo account (same transfer account, amount and sign, within 5 days, not tied to a FamZoo import). It claims that row (cleared, `[FZYN:...]` memo tag) instead of creating a duplicate pair. The memo tag stands in for `import_id`, which the API can't set on existing rows.
-- **Notification shortcut**: The `FamZoo Notification.shortcut` file is included in the repo. It must be installed in macOS Shortcuts app to receive sync notifications.
-
-## Notification System
-
-After each sync, `famzoo-sync.sh` sends a message to the "FamZoo Notification" Shortcut:
-
-| Scenario | Message |
-|----------|---------|
-| Transactions created | `FamZoo Sync: Created N new transactions` |
-| No new transactions | `FamZoo Sync: No new transactions` |
-| No transactions found | `FamZoo Sync: No transactions found` |
-| Error | `FamZoo Sync Error: <sanitized reason or exit status>` |
-
-The Shortcut file (`FamZoo Notification.shortcut`) is checked into the repo. To install on a new Mac: double-click to import into Shortcuts app.
+- **Reporting**: The scheduled wrapper atomically writes its private sync
+  receipt in `~/.local/state/famzoo-ynab-sync/`. Dry runs and diagnostic
+  commands do not replace it.
 
 ## Code Hygiene
 
@@ -110,7 +99,7 @@ cp .env.example .env
 
 ## Development Notes
 
-- Do not modify `.famzoo_sync_state.json` manually - use `reset` or `skip` commands
+- Use `reset`, `skip`, or `reconcile-legacy` for local state changes.
 - The `.env` file is gitignored; use `.env.example` as a template
 - Virtual environments (`venv/`, `.venv/`) are gitignored
 

@@ -68,9 +68,15 @@ def fetch_transactions(config, since_date=None, max_pages=5):
             password=config.famzoo_password,
             account_name=name,
         )
-        if not famzoo.login():
-            raise Exception("Failed to log in to FamZoo. Check your credentials.")
-        txs = famzoo.get_transactions(max_pages=max_pages, start_date=since_date)
+        try:
+            print_status("Starting FamZoo browser and login...", "info")
+            if not famzoo.login():
+                raise ValueError("Failed to log in to FamZoo. Check your credentials.")
+            print_status("Downloading FamZoo transaction export...", "info")
+            txs = famzoo.get_transactions(max_pages=max_pages, start_date=since_date)
+        except Exception:
+            print_status("FamZoo browser or export failed.", "error")
+            raise
         labels.append(famzoo.selected_account)
         print_status(f"{famzoo.selected_account}: {len(txs)} transactions", "info")
         last4 = "".join(ch for ch in famzoo.selected_account if ch.isdigit())[-4:]

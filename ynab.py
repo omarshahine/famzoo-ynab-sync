@@ -80,14 +80,17 @@ class YNABClient:
         """Make an API request."""
         url = f"{self.BASE_URL}{endpoint}"
 
-        if method == "GET":
-            response = self.session.get(url)
-        elif method == "POST":
-            response = self.session.post(url, json=data)
-        elif method == "PATCH":
-            response = self.session.patch(url, json=data)
-        else:
-            raise ValueError(f"Unsupported method: {method}")
+        try:
+            if method == "GET":
+                response = self.session.get(url, timeout=(10, 30))
+            elif method == "POST":
+                response = self.session.post(url, json=data, timeout=(10, 30))
+            elif method == "PATCH":
+                response = self.session.patch(url, json=data, timeout=(10, 30))
+            else:
+                raise ValueError(f"Unsupported method: {method}")
+        except requests.Timeout as exc:
+            raise ValueError("YNAB request timed out.") from exc
 
         if response.status_code == 401:
             raise Exception("Invalid YNAB API token")

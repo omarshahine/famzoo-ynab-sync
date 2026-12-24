@@ -33,10 +33,10 @@ class Config:
         """Load configuration from environment variables and .env file.
 
         Secrets (FAMZOO_PASSWORD, YNAB_API_TOKEN) are expected to be set in the
-        environment before this is called (sourced from ~/.secrets.env by the
-        shell wrapper). Non-secret config is loaded from the .env file.
+        environment before this is called. The scheduled wrapper obtains
+        only the two required secrets through with-secrets. Non-secret config is loaded from the .env file.
         """
-        # Load non-secret config from .env (secrets already in env via ~/.secrets.env)
+        # Load non-secret config from .env.
         load_dotenv(env_path)
 
         required_vars = [

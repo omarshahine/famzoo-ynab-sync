@@ -195,6 +195,20 @@ Reset the sync tracking state (will re-sync all transactions on next run).
 
 The repository includes a launchd plist file (`com.famzoo-ynab-sync.plist`) that runs the sync automatically every day.
 
+The schedule is 08:00 local time. The scheduled wrapper uses `with-secrets`
+from the launch agent's `PATH` and requests only `FAMZOO_PASSWORD` and
+`YNAB_API_KEY`. Replace the username in the plist's `PATH` entry as well as
+the working and log paths. Manual commands can still read credentials from
+their environment. The venv uses its own Chromium installation when present.
+
+Scheduled output shows stage names and counts as they happen. The CLI gets
+five minutes, followed by a short process cleanup window and a bounded
+notification attempt. A timeout exits nonzero without retrying. If it occurs
+during YNAB writes, reconcile the destination and local state before running
+the job again. Only one wrapper command can run in a state directory at a
+time. For a machine move, stop the old agent and confirm it is idle before
+copying its state and enabling the new agent.
+
 #### Installation
 
 1. **Update paths in the plist** (if needed):
@@ -204,6 +218,7 @@ The repository includes a launchd plist file (`com.famzoo-ynab-sync.plist`) that
    <key>ProgramArguments</key>
    <array>
        <string>/Users/YOUR_USERNAME/GitHub/famzoo-ynab-sync/famzoo-sync.sh</string>
+       <string>--scheduled</string>
        <string>sync</string>
    </array>
 

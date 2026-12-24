@@ -80,27 +80,29 @@ class YNABClient:
         """Make an API request."""
         url = f"{self.BASE_URL}{endpoint}"
 
+        if method not in {"GET", "POST", "PATCH"}:
+            raise ValueError(f"Unsupported method: {method}")
+        result_unknown = " The write outcome is unknown." if method != "GET" else ""
         try:
-            if method == "GET":
-                response = self.session.get(url, timeout=(10, 30))
-            elif method == "POST":
-                response = self.session.post(url, json=data, timeout=(10, 30))
-            elif method == "PATCH":
-                response = self.session.patch(url, json=data, timeout=(10, 30))
-            else:
-                raise ValueError(f"Unsupported method: {method}")
-        except requests.Timeout as exc:
-            raise ValueError("YNAB request timed out.") from exc
+            response = self.session.request(method, url, json=data, timeout=(10, 30), allow_redirects=False)
+        except requests.Timeout:
+            raise ValueError(f"YNAB request timed out.{result_unknown}") from None
+        except requests.RequestException:
+            raise ValueError(f"YNAB connection failed.{result_unknown}") from None
 
         if response.status_code == 401:
-            raise Exception("Invalid YNAB API token")
-        elif response.status_code == 404:
-            raise Exception("Budget or account not found")
-        elif response.status_code >= 400:
-            error_msg = response.json().get("error", {}).get("detail", response.text)
-            raise Exception(f"YNAB API error: {error_msg}")
-
-        return response.json()
+            raise ValueError("Invalid YNAB API token.")
+        if response.status_code == 404:
+            raise ValueError("YNAB budget or account not found.")
+        if not 200 <= response.status_code < 300:
+            raise ValueError(f"YNAB request failed (HTTP {response.status_code}).{result_unknown}")
+        try:
+            result = response.json()
+        except ValueError:
+            raise ValueError(f"YNAB returned an invalid response.{result_unknown}") from None
+        if not isinstance(result, dict) or not isinstance(result.get("data"), dict):
+            raise ValueError(f"YNAB returned an invalid response.{result_unknown}")
+        return result
 
     def test_connection(self) -> bool:
         """Test the API connection and validate budget/account."""

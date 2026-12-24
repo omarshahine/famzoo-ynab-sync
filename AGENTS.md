@@ -23,10 +23,7 @@ python main.py test-famzoo
 python main.py reset
 
 # Run unit tests (no network; never writes to YNAB)
-python -m unittest test_payee test_tracker test_ynab
-
-# Install Playwright browser (after fresh venv)
-playwright install chromium
+python -m unittest discover
 ```
 
 ## Project Overview
@@ -38,7 +35,7 @@ CLI tool that syncs transactions from FamZoo prepaid cards to YNAB (You Need A B
 | File | Purpose |
 |------|---------|
 | `main.py` | Click CLI with commands: `sync`, `status`, `list-budgets`, `list-accounts`, `test-famzoo`, `reset`, `skip` |
-| `famzoo.py` | FamZoo web scraper (Playwright headless Chromium, CSV download) |
+| `famzoo.py` | Authenticated HTTPS client for FamZoo CSV exports |
 | `ynab.py` | YNAB API client (REST, creates transactions) |
 | `tracker.py` | Dedup tracker using `.famzoo_sync_state.json` (fixed floor date, transaction IDs) |
 | `config.py` | Loads config from env + `.env` |
@@ -54,9 +51,9 @@ CLI tool that syncs transactions from FamZoo prepaid cards to YNAB (You Need A B
 
 ## Secrets
 
-Secrets are stored in `~/.secrets-macbook-pro.env` (chezmoi), legacy fallback `~/.secrets.env` (sourced by `famzoo-sync.sh` before running Python):
+The scheduled wrapper requests only these two names through `with-secrets`:
 
-| secrets.env Key | App Env Var |
+| Secret Name | App Env Var |
 |-----------------|-------------|
 | `FAMZOO_PASSWORD` | `FAMZOO_PASSWORD` |
 | `YNAB_API_KEY` | `YNAB_API_TOKEN` (mapped by shell wrapper) |
@@ -101,14 +98,11 @@ source venv/bin/activate
 # Install dependencies
 pip install -r requirements.txt
 
-# Install Playwright browser
-playwright install chromium
-
 # Copy and fill in config
 cp .env.example .env
 # Edit .env with YNAB budget/account IDs (non-secret config)
 
-# Ensure secrets are in ~/.secrets-macbook-pro.env (legacy fallback: ~/.secrets.env)
+# Provision both names with with-secrets for scheduled runs.
 # Required entries:
 #   export FAMZOO_PASSWORD="your_password"
 #   export YNAB_API_KEY="your_ynab_token"
@@ -119,7 +113,6 @@ cp .env.example .env
 - Do not modify `.famzoo_sync_state.json` manually - use `reset` or `skip` commands
 - The `.env` file is gitignored; use `.env.example` as a template
 - Virtual environments (`venv/`, `.venv/`) are gitignored
-- Playwright requires `playwright install chromium` after fresh venv setup
 
 ## Clawpatch
 

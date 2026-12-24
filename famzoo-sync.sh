@@ -8,8 +8,4 @@ if [ ! -x "$PYTHON" ]; then
     exit 1
 fi
 
-if [ -d "$SCRIPT_DIR/venv/browsers" ]; then
-    export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$SCRIPT_DIR/venv/browsers}"
-fi
-
 exec "$PYTHON" "$SCRIPT_DIR/sync_job.py" "$@"

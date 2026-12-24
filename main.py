@@ -55,38 +55,39 @@ def require_no_holds(tracker, transfer_holds=0):
 
 
 def fetch_transactions(config, since_date=None, max_pages=5):
-    """Log in once per configured card and merge their transactions.
+    """Fetch all configured cards before returning any transactions.
 
-    Returns (transactions, synced_account_labels). Raises if a login fails or
-    an account name doesn't match exactly one FamZoo account.
+    max_pages is retained for CLI callers. The export includes the full range.
     """
+    names = config.famzoo_account_names
+    if not names:
+        raise ValueError("No FamZoo account is configured.")
+    end_date = datetime.now()
     merged, seen, labels = [], set(), []
-    for name in config.famzoo_account_names:
-        famzoo = FamZooScraper(
-            family_name=config.famzoo_family_name,
-            member_name=config.famzoo_member_name,
-            password=config.famzoo_password,
-            account_name=name,
-        )
-        try:
-            print_status("Starting FamZoo browser and login...", "info")
-            if not famzoo.login():
-                raise ValueError("Failed to log in to FamZoo. Check your credentials.")
-            print_status("Downloading FamZoo transaction export...", "info")
-            txs = famzoo.get_transactions(max_pages=max_pages, start_date=since_date)
-        except Exception:
-            print_status("FamZoo browser or export failed.", "error")
-            raise
-        labels.append(famzoo.selected_account)
-        print_status(f"{famzoo.selected_account}: {len(txs)} transactions", "info")
-        last4 = "".join(ch for ch in famzoo.selected_account if ch.isdigit())[-4:]
-        for tx in txs:
-            # IDs hash date+description+amount, so the same purchase on two cards
-            # collides. The first card keeps the bare ID, preserving existing state.
-            if tx.transaction_id in seen:
-                tx.transaction_id = f"{tx.transaction_id}_{last4}"
-            seen.add(tx.transaction_id)
-            merged.append(tx)
+    with FamZooScraper(config.famzoo_family_name, config.famzoo_member_name, config.famzoo_password) as famzoo:
+        print_status("Signing in to FamZoo...", "info")
+        famzoo.login()
+        accounts = famzoo.list_accounts()
+        selected = []
+        for name in names:
+            matches = [account for account in accounts if name.lower() in account[1].lower()]
+            if len(matches) != 1:
+                raise ValueError(f"A configured FamZoo account matched {len(matches)} accounts (expected one).")
+            selected.append(matches[0])
+
+        for index, account in enumerate(selected, start=1):
+            print_status(f"Downloading FamZoo export {index} of {len(selected)}...", "info")
+            txs = famzoo.get_transactions(account, start_date=since_date, end_date=end_date)
+            label = account[1]
+            labels.append(label)
+            print_status(f"{label}: {len(txs)} transactions", "info")
+            last4 = "".join(ch for ch in label if ch.isdigit())[-4:]
+            for tx in txs:
+                # Preserve existing IDs when the same purchase appears on two cards.
+                if tx.transaction_id in seen:
+                    tx.transaction_id = f"{tx.transaction_id}_{last4}"
+                seen.add(tx.transaction_id)
+                merged.append(tx)
     return merged, labels
 
 
@@ -141,7 +142,7 @@ def bind_destination(ctx, budget_id, account_id):
 
 @cli.command()
 @click.option("--dry-run", is_flag=True, help="Show what would be synced without making changes")
-@click.option("--max-pages", default=5, help="Maximum number of transaction pages to fetch")
+@click.option("--max-pages", default=5, help="Accepted for compatibility. The CSV includes the full requested range.")
 @click.option("--force", is_flag=True, help="Sync all transactions, ignoring tracking state")
 @click.option("--since", default=None, help="Only sync transactions after this date (YYYY-MM-DD)")
 @click.option("--hold-unverified-transfers", is_flag=True,
@@ -171,8 +172,6 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
             try:
                 since_date = parse_date(since)
                 print_status(f"Fetching transactions since {since_date.strftime('%Y-%m-%d')} (--since flag)...", "info")
-                # Set this as the floor date if not already set
-                tracker.set_first_sync_date(since_date)
             except ValueError as e:
                 print_status(str(e), "error")
                 sys.exit(1)
@@ -185,7 +184,6 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
             else:
                 # First sync - default to 90 days ago and save as floor
                 since_date = datetime.now() - timedelta(days=90)
-                tracker.set_first_sync_date(since_date)
                 print_status(f"Fetching transactions since {since_date.strftime('%Y-%m-%d')} (first sync, setting floor)...", "info")
         else:
             print_status(f"Fetching all transactions (--force flag)...", "info")
@@ -193,6 +191,8 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
         # Fetch transactions with date filter applied at source
         print_status(f"Connecting to FamZoo ({len(config.famzoo_account_names)} account(s))...", "info")
         transactions, _ = fetch_transactions(config, since_date, max_pages)
+        if since_date is not None:
+            tracker.set_first_sync_date(since_date)
         possible = unverified_transfer_candidates(transactions) if hold_unverified_transfers else set()
         internal_ids = set() if hold_unverified_transfers else find_internal_transfers(transactions)
 
@@ -470,7 +470,7 @@ def skip(ctx):
 
 
 @cli.command()
-@click.option("--max-pages", default=3, help="Maximum number of transaction pages to fetch")
+@click.option("--max-pages", default=3, help="Accepted for compatibility. The CSV includes the full requested range.")
 @click.pass_context
 def test_famzoo(ctx, max_pages):
     """Test FamZoo connection and fetch transactions (without syncing)."""

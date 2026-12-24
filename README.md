@@ -4,7 +4,7 @@ A CLI tool that syncs transactions from FamZoo to YNAB (You Need A Budget).
 
 ## Features
 
-- Fetches transactions from FamZoo using browser automation (Playwright)
+- Downloads FamZoo transaction spreadsheets over HTTPS
 - Creates transactions in YNAB via their API
 - **Smart payee name normalization** - cleans up merchant names (removes prefixes like "SP", "SQ", location info, etc.)
 - **Transfer handling** - FamZoo transfers appear as proper YNAB transfers linked to your checking account
@@ -40,13 +40,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 4. Install Playwright browsers
-
-```bash
-playwright install chromium
-```
-
-### 5. Configure environment variables
+### 4. Configure environment variables
 
 Copy the example environment file and edit it with your credentials:
 
@@ -165,7 +159,7 @@ Sync transactions from FamZoo to YNAB.
 
 Options:
 - `--dry-run`: Show what would be synced without making changes (reads YNAB to preview transfer links)
-- `--max-pages N`: Maximum number of transaction pages to fetch (default: 5)
+- `--max-pages N`: Accepted for compatibility. The CSV includes the full requested range.
 - `--force`: Sync all transactions, ignoring tracking state
 - `--since DATE`: Only sync transactions after this date (formats: YYYY-MM-DD, MM/DD/YYYY)
 
@@ -199,14 +193,16 @@ The schedule is 08:00 local time. The scheduled wrapper uses `with-secrets`
 from the launch agent's `PATH` and requests only `FAMZOO_PASSWORD` and
 `YNAB_API_KEY`. Replace the username in the plist's `PATH` entry as well as
 the working and log paths. Manual commands can still read credentials from
-their environment. The venv uses its own Chromium installation when present.
+their environment.
 
 Scheduled output shows stage names and counts as they happen. The CLI gets
 five minutes, followed by a short process cleanup window and a bounded
 notification attempt. A timeout exits nonzero without retrying. If it occurs
 during YNAB writes, reconcile the destination and local state before running
-the job again. Only one wrapper command can run in a state directory at a
-time. For a machine move, stop the old agent and confirm it is idle before
+the job again. For a lost create response, an unchanged transaction from the same
+destination and export is submitted with its original YNAB import ID, so YNAB can
+report it as already imported. Only one wrapper command can run in a state
+directory at a time. For a machine move, stop the old agent and confirm it is idle before
 copying its state and enabling the new agent.
 
 #### Installation
@@ -400,7 +396,7 @@ pip install -r requirements.txt
 
 1. Verify your credentials in `.env`
 2. Try running `./famzoo-sync.sh test-famzoo` to debug
-3. Make sure Playwright browsers are installed: `playwright install chromium`
+3. If FamZoo rejects sign-in or does not confirm the requested account and dates, the sync stops before contacting YNAB.
 
 ### YNAB API errors
 
@@ -451,7 +447,7 @@ This opens the Shortcuts app and prompts you to add it. If the Shortcut is not i
 ## Files
 
 - `main.py` - Main CLI application
-- `famzoo.py` - FamZoo web scraper using Playwright
+- `famzoo.py` - FamZoo HTTPS client and CSV parser
 - `ynab.py` - YNAB API client
 - `tracker.py` - Transaction tracking to prevent duplicates
 - `config.py` - Configuration management

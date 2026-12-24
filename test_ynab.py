@@ -4,15 +4,16 @@ Run with:  python -m unittest test_ynab
 No test talks to YNAB: the client's HTTP methods are replaced with fakes.
 """
 import unittest
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import requests
 from click.testing import CliRunner
 
 from main import cli
 from tracker import TransactionTracker
-from datetime import datetime
 
 from famzoo import FamZooTransaction
 from ynab import MEMO_LIMIT, YNABClient, plan_transfer_links
@@ -310,6 +311,75 @@ class TransferLinkTests(unittest.TestCase):
         tx = client.famzoo_to_ynab(fz(20, 2000.0, DEPOSIT))
         plan = plan_transfer_links([tx], [existing("bank", 19, 2000.0)], None)
         self.assertEqual((plan.to_create, plan.links), ([tx], []))
+
+
+class RequestDeadlineTests(unittest.TestCase):
+    def test_all_ynab_verbs_have_connect_and_read_deadlines(self):
+        client = YNABClient("synthetic-token", "synthetic-budget", "synthetic-account")
+        with patch.object(client.session, "request") as request:
+            request.return_value.status_code = 200
+            request.return_value.json.return_value = {"data": {}}
+            for method in ("GET", "POST", "PATCH"):
+                client._make_request(method, "/synthetic")
+                request.assert_called_with(method, f"{client.BASE_URL}/synthetic", json=None,
+                                           timeout=(10, 30), allow_redirects=False)
+
+    def test_post_send_reset_retries_with_same_import_id_and_one_remote_row(self):
+        tx = fz(20, -5, "SYNTHETIC MERCHANT")
+        config = SimpleNamespace(famzoo_account_names=["synthetic-card"], ynab_api_token="synthetic-token",
+                                 ynab_budget_id="synthetic-budget", ynab_account_id="synthetic-account",
+                                 ynab_transfer_account_id=None)
+        remote = {}
+        posts = []
+
+        def fake_request(method, url, *, json, timeout, allow_redirects):
+            self.assertEqual(timeout, (10, 30))
+            self.assertFalse(allow_redirects)
+            if method == "GET":
+                return SimpleNamespace(status_code=200, json=lambda: {"data": {}})
+            self.assertEqual(method, "POST")
+            [row] = json["transactions"]
+            key = (url, row["account_id"], row["import_id"])
+            posts.append(key)
+            if key not in remote:
+                remote[key] = row
+                # Simulate acceptance by YNAB before its response is lost.
+                raise requests.ConnectionError(ConnectionResetError(54, "synthetic reset"))
+            return SimpleNamespace(status_code=201, json=lambda: {
+                "data": {"transactions": [], "duplicate_import_ids": [row["import_id"]]}
+            })
+
+        runner = CliRunner()
+        with runner.isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions", return_value=([tx], [tx.account])), \
+             patch("requests.Session.request", side_effect=fake_request):
+            prior = fz(19, -4, "OTHER SYNTHETIC MERCHANT")
+            tracker = TransactionTracker()
+            tracker.set_first_sync_date(datetime(2026, 11, 1))
+            tracker.mark_imported([prior])
+            before = Path(tracker.state_file).read_bytes()
+
+            failure = runner.invoke(cli, ["sync"])
+            self.assertEqual(failure.exit_code, 1, failure.output)
+            self.assertIn("YNAB connection failed. The write outcome is unknown.", failure.output)
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(Path(tracker.state_file).read_bytes(), before)
+
+            retry = runner.invoke(cli, ["sync"])
+            self.assertEqual(retry.exit_code, 0, retry.output)
+            self.assertIn("Created 0 new transactions", retry.output)
+            self.assertIn("Skipped 1 duplicate transactions", retry.output)
+            self.assertEqual(len(posts), 2)
+            self.assertEqual(posts[0], posts[1])
+            self.assertEqual(len(remote), 1)
+            state = TransactionTracker().state
+            self.assertEqual(state.imported_transaction_ids, [prior.transaction_id, tx.transaction_id])
+            self.assertEqual(len(state.imported_settle_keys), 2)
+
+            next_run = runner.invoke(cli, ["sync"])
+            self.assertEqual(next_run.exit_code, 0, next_run.output)
+            self.assertIn("No new transactions to sync", next_run.output)
+            self.assertEqual(len(posts), 2)
 
 
 if __name__ == "__main__":

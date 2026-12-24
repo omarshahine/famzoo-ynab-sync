@@ -9,8 +9,8 @@ import sync_job
 
 
 class SyncJobTests(unittest.TestCase):
-    def test_scheduled_timeout_streams_safe_progress_and_cleans_up_browser_group(self):
-        # The grandchild uses a separate session, as the Playwright browser does.
+    def test_scheduled_timeout_streams_safe_progress_and_cleans_up_child_group(self):
+        # Exercise cleanup of a descendant with its own process group.
         script = """
 import subprocess, sys, time
 subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)

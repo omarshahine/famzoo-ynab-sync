@@ -19,8 +19,20 @@ SHORTCUT = "FamZoo Notification"
 NETWORK_COMMANDS = {"sync", "status", "list-budgets", "list-accounts", "skip", "test-famzoo"}
 SAFE_PROGRESS = re.compile(
     r"Loading configuration\.\.\.|Connecting to FamZoo \(\d+ account\(s\)\)\.\.\.|"
-    r"Starting FamZoo browser and login\.\.\.|Downloading FamZoo transaction export\.\.\.|"
-    r"FamZoo browser or export failed\.|YNAB request timed out\.|"
+    r"Signing in to FamZoo\.\.\.|Downloading FamZoo export \d+ of \d+\.\.\.|"
+    r"FamZoo (?:sign-in page|sign-in|transactions page|filtered transactions page|spreadsheet download) "
+    r"(?:timed out|request failed|failed \(HTTP \d+\))\.|"
+    r"FamZoo sign-in (?:page is missing its session field|returned an unexpected response|did not return a valid session URL)\.|"
+    r"No FamZoo account is configured\.|FamZoo refused sign-in\.|A configured FamZoo account matched \d+ accounts \(expected one\)\.|"
+    r"FamZoo did not confirm (?:the requested account|both requested dates)\.|"
+    r"FamZoo start date is after the end date\.|"
+    r"FamZoo (?:sign-in page|transactions page|filtered transactions page|spreadsheet download) did not return (?:HTML|CSV)\.|"
+    r"FamZoo transactions page is missing its (?:spreadsheet download|account selector)\.|"
+    r"Invalid FamZoo CSV (?:row|near row) \d+|"
+    r"FamZoo CSV (?:is not valid UTF-8|is missing required transaction columns|repeats a column|"
+    r"includes a transaction outside the confirmed dates)\.|"
+    r"YNAB (?:request timed out|connection failed|request failed \(HTTP \d+\)|returned an invalid response)"
+    r"\.(?: The write outcome is unknown\.)?|"
     r"Found \d+ (?:new )?transactions(?: in FamZoo| to sync)|"
     r"Connecting to YNAB\.\.\.|Successfully connected to YNAB!|Syncing transactions to YNAB\.\.\.|"
     r"Created \d+ new transactions in YNAB|Linked \d+ transfers already imported by the bank feed|"
@@ -29,7 +41,7 @@ SAFE_PROGRESS = re.compile(
 
 
 def stop_tree(process):
-    # Playwright may start Chromium in a separate process group.
+    # Include any subprocesses that started a separate process group.
     groups = {process.pid: [process.pid]}
     try:
         snapshot = subprocess.check_output(
@@ -37,7 +49,7 @@ def stop_tree(process):
         )
     except (OSError, subprocess.SubprocessError):
         snapshot = ""
-        print("WARNING: Could not inspect separate browser process groups.", flush=True)
+        print("WARNING: Could not inspect separate child process groups.", flush=True)
     children = {}
     for line in snapshot.splitlines():
         pid, parent, group = map(int, line.split())

@@ -186,6 +186,69 @@ class HTTPSExportTests(unittest.TestCase):
                     fetch_transactions(self.config, self.start)
                 self.assertEqual(http.call_count, 5)
 
+    @staticmethod
+    def exact_date_markup(start_markup, end_markup):
+        filtered = page()
+        for item, value, markup in (("START", START, start_markup), ("END", END, end_markup)):
+            old = f'<input id="P17_{item}_DATE_input" value="{value}">'
+            filtered._content = filtered.content.replace(old.encode(), markup.encode())
+        return filtered
+
+    def test_exact_date_elements_and_companions_allow_verified_export(self):
+        self.config.famzoo_account_names = ["1111"]
+        for shape in ("exact input", "exact custom element", "custom element with companion"):
+            markup = []
+            for item, value in (("START", START), ("END", END)):
+                if shape == "exact input":
+                    field = f'<input id="P17_{item}_DATE" value="{value}">'
+                else:
+                    field = f'<apex-date-picker id="P17_{item}_DATE" value="{value}"></apex-date-picker>'
+                if shape == "custom element with companion":
+                    field += f'<input id="P17_{item}_DATE_display" value="{value}">'
+                markup.append(field)
+            with self.subTest(shape=shape), patch(
+                "requests.Session.request", side_effect=[
+                    self.login_page, self.signin, self.bootstrap, page(),
+                    self.exact_date_markup(*markup), response(CSV, "text/csv"),
+                ]
+            ) as http:
+                transactions, _ = fetch_transactions(self.config, self.start)
+                self.assertEqual(len(transactions), 1)
+                self.assertEqual(http.call_args.args[1], f"{ROOT}{TX}:{ACTION}")
+
+    def test_ambiguous_or_missing_date_echo_never_downloads_or_writes_state(self):
+        primary = f'<apex-date-picker id="P17_START_DATE" value="{START}"></apex-date-picker>'
+        companion = f'<input id="P17_START_DATE_display" value="{START}">'
+        end = f'<apex-date-picker id="P17_END_DATE" value="{END}"></apex-date-picker>'
+        cases = {
+            "suffix alone": companion,
+            "duplicate exact IDs": primary + primary,
+            "duplicate companions": primary + companion + companion,
+            "missing primary value": '<apex-date-picker id="P17_START_DATE"></apex-date-picker>' + companion,
+            "missing companion value": primary + '<input id="P17_START_DATE_display">',
+            "conflicting companion": primary + '<input id="P17_START_DATE_display" value="11/02/2020">',
+            "conflicting legacy input": primary + '<input id="P17_START_DATE_input" value="11/02/2020">',
+            "missing field": "",
+            "invalid calendar day": primary.replace(START, "11/31/2020"),
+            "different requested date": primary.replace(START, "11/02/2020"),
+        }
+        runner = CliRunner()
+        for label, start in cases.items():
+            with (
+                self.subTest(label=label), runner.isolated_filesystem(),
+                patch("main.Config.from_env", return_value=self.config),
+                patch("main.YNABClient", side_effect=AssertionError("unexpected YNAB access")) as ynab,
+                patch("requests.Session.request", side_effect=[
+                    self.login_page, self.signin, self.bootstrap, page(), self.exact_date_markup(start, end),
+                ]) as http,
+            ):
+                result = runner.invoke(cli, ["sync", "--since", "2020-11-01"])
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertIn("did not confirm both requested dates", result.output)
+                self.assertEqual(http.call_count, 5)
+                self.assertFalse(Path(".famzoo_sync_state.json").exists())
+                ynab.assert_not_called()
+
     def test_second_export_failure_never_reaches_ynab_or_writes_state(self):
         cases = [(response("<title>Sign In</title>"), "did not return CSV"),
                  (response("<html>unexpected</html>", "text/csv"), "missing required transaction columns"),

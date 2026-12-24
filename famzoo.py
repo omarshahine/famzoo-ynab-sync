@@ -207,15 +207,27 @@ class FamZooScraper:
 
     @staticmethod
     def _echoed_date(page, item):
-        fields = page.select(f"input#{item}_input")
-        if not fields:
-            fields = page.select(f"input#{item}")
-        if len(fields) != 1:
-            raise ValueError("FamZoo did not confirm both requested dates.")
+        error = "FamZoo did not confirm both requested dates."
+        exact = page.select(f"#{item}")
+        related = page.select(f'input[id^="{item}_"]')
+        if len(exact) > 1 or len(related) > 1:
+            raise ValueError(error)
+        if not exact and (not related or related[0]["id"] != f"{item}_input"):
+            raise ValueError(error)
+
+        # The exact ID is authoritative. A companion input, when present,
+        # must corroborate it; the legacy _input alone is also supported.
+        values = [field.get("value", "").strip() for field in exact + related]
+        if len(set(values)) != 1:
+            raise ValueError(error)
+        value = values[0]
         try:
-            return datetime.strptime(fields[0].get("value", "").strip(), FamZooScraper.DATE_FORMAT).date()
+            echoed = datetime.strptime(value, FamZooScraper.DATE_FORMAT).date()
         except ValueError:
-            raise ValueError("FamZoo did not confirm both requested dates.") from None
+            raise ValueError(error) from None
+        if echoed.strftime(FamZooScraper.DATE_FORMAT) != value:
+            raise ValueError(error)
+        return echoed
 
     def get_transactions(self, account, start_date=None, end_date=None):
         """Require the portal to echo the selected card and range before exporting."""

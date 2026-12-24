@@ -79,6 +79,7 @@ class FamZooScraper:
     ORIGIN = "https://app.famzoo.com"
     BASE_URL = f"{ORIGIN}/ords/"
     LOGIN_PAGE = "f?p=197:101"
+    MAX_NAVIGATION_REDIRECTS = 4
     REQUEST_TIMEOUT = (10, 30)  # Connect and read, respectively.
     DATE_FORMAT = "%m/%d/%Y"
     EXPORT_ROW_LIMIT = 1000
@@ -91,27 +92,59 @@ class FamZooScraper:
         self.member_name = member_name
         self.password = password
         self._http = requests.Session()
+        self._browser_headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Origin": self.ORIGIN,
+            "Referer": self.BASE_URL + self.LOGIN_PAGE,
+            "X-Requested-With": "XMLHttpRequest",
+        }
         self._session_id = None
         self._exports_requested = 0
 
-    def _request(self, method, path, stage, **kwargs):
+    def _request(self, method, path, stage, *, read_page=None, **kwargs):
+        url = self.BASE_URL + path
+        visited = {url}
+        for hop in range(self.MAX_NAVIGATION_REDIRECTS + 1):
+            try:
+                response = self._http.request(method, url, timeout=self.REQUEST_TIMEOUT,
+                                               headers=self._browser_headers, allow_redirects=False, **kwargs)
+            except requests.Timeout:
+                raise ValueError(f"FamZoo {stage} timed out.") from None
+            except requests.RequestException:
+                raise ValueError(f"FamZoo {stage} request failed.") from None
+            if response.status_code == 200:
+                return response
+            if method != "GET" or read_page is None or response.status_code not in (301, 302, 303, 307, 308):
+                raise ValueError(f"FamZoo {stage} failed (HTTP {response.status_code}).")
+            url = self._read_redirect(url, response.headers.get("Location", ""), read_page)
+            if url in visited or hop == self.MAX_NAVIGATION_REDIRECTS:
+                raise ValueError("FamZoo navigation redirect limit reached.")
+            visited.add(url)
+
+    @staticmethod
+    def _read_redirect(current, target, page):
+        # Restrict redirects to the same read-only page. The APEX request field
+        # and item values must be empty. A redirect may rotate its session.
+        message = "FamZoo refused an unsafe navigation redirect."
+        if not target or re.search(r"[\\\x00-\x20\x7f]", target):
+            raise ValueError(message)
         try:
-            response = self._http.request(method, self.BASE_URL + path, timeout=self.REQUEST_TIMEOUT,
-                                           allow_redirects=False, **kwargs)
-        except requests.Timeout:
-            raise ValueError(f"FamZoo {stage} timed out.") from None
-        except requests.RequestException:
-            raise ValueError(f"FamZoo {stage} request failed.") from None
-        if response.status_code != 200:
-            raise ValueError(f"FamZoo {stage} failed (HTTP {response.status_code}).")
-        return response
+            location = urlsplit(urljoin(current, target))
+            params = parse_qs(location.query, strict_parsing=True, max_num_fields=1)
+        except ValueError:
+            raise ValueError(message) from None
+        if (location.scheme != "https" or location.netloc != "app.famzoo.com"
+                or location.path != "/ords/f" or location.fragment or set(params) != {"p"}
+                or not re.fullmatch(rf"197:{page}:[0-9]+:{{0,6}}", params["p"][0])):
+            raise ValueError(message)
+        return location.geturl()
 
     @staticmethod
     def _media_type(response):
         return response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
 
-    def _html_page(self, path, stage):
-        response = self._request("GET", path, stage)
+    def _html_page(self, path, stage, *, read_page=None):
+        response = self._request("GET", path, stage, read_page=read_page)
         if self._media_type(response) != "text/html":
             raise ValueError(f"FamZoo {stage} did not return HTML.")
         return BeautifulSoup(response.content, "lxml")
@@ -129,8 +162,6 @@ class FamZooScraper:
             data={"p_request": "APPLICATION_PROCESS=FZ_AJAX_PG_SIGNIN_SIGNIN",
                   "p_instance": instance, "p_flow_id": "197", "p_flow_step_id": "101",
                   "x01": self.family_name, "x02": self.member_name, "x03": self.password, "x04": "N"},
-            headers={"Origin": self.ORIGIN, "Referer": self.BASE_URL + self.LOGIN_PAGE,
-                     "X-Requested-With": "XMLHttpRequest"},
         )
         try:
             result = response.json()
@@ -152,7 +183,11 @@ class FamZooScraper:
         if (location.scheme != "https" or location.netloc != "app.famzoo.com"
                 or location.path != "/ords/f" or not match or match[1] == "101"):
             raise ValueError("FamZoo sign-in did not return a valid session URL.")
-        self._session_id = match[2]
+        session = match[2]
+        # Prime the authenticated cookie jar on page 70. The navigation
+        # redirect may show another session without replacing the sign-in ID.
+        self._html_page(f"f?p=197:70:{session}", "account bootstrap page", read_page=70)
+        self._session_id = session
 
     @staticmethod
     def _account_select(page):

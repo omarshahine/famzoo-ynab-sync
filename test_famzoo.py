@@ -89,13 +89,21 @@ class HTTPSExportTests(unittest.TestCase):
                                       famzoo_account_names=["1111", "2222"],
                                       ynab_budget_id="dummy-budget", ynab_account_id="dummy-account")
         self.login_page = response('<input id="pInstance" value="9876543210">')
-        self.signin = response(json.dumps({"fieldErrors": [], "url": "f?p=197:70:1234567890"}),
+        self.signin = response(json.dumps({"fieldErrors": [], "url": "f?p=197:31:1234567890"}),
                                "application/json")
+        self.bootstrap = response("<title>Synthetic account landing page</title>")
         self.start = datetime(2020, 11, 1)
+
+    @staticmethod
+    def redirect(location, status=302):
+        reply = response("", status=status)
+        reply.headers["Location"] = location
+        return reply
 
     def test_one_login_fetches_both_accounts_with_distinct_source_ids(self):
         with patch("requests.Session.request", autospec=True,
-                   side_effect=[self.login_page, self.signin, page(), page(),
+                   side_effect=[self.login_page, self.signin, self.redirect("f?p=197:70:2234567890:::::"),
+                                self.bootstrap, page(), page(),
                                 response(CSV, "text/csv"), page("2"), response(CSV, "text/csv")]) as http:
             txs, labels = fetch_transactions(self.config, self.start)
         self.assertEqual(labels, ["Test card 1111", "Test card 2222"])
@@ -108,7 +116,9 @@ class HTTPSExportTests(unittest.TestCase):
 
         filters = "P17_ACCOUNTS,P17_START_DATE,P17_END_DATE,P17_ROWS"
         self.assertEqual([call.args[1:] for call in http.call_args_list], [
-            ("GET", ROOT + "f?p=197:101"), ("POST", ROOT + "wwv_flow.show"), ("GET", ROOT + TX),
+            ("GET", ROOT + "f?p=197:101"), ("POST", ROOT + "wwv_flow.show"),
+            ("GET", ROOT + "f?p=197:70:1234567890"), ("GET", ROOT + "f?p=197:70:2234567890:::::"),
+            ("GET", ROOT + TX),
             ("GET", f"{ROOT}{TX}::::{filters}:1,{START},{END},1000"), ("GET", f"{ROOT}{TX}:{ACTION}"),
             ("GET", f"{ROOT}{TX}::::{filters}:2,{START},{END},1000"), ("GET", f"{ROOT}{TX}:{ACTION}"),
         ])
@@ -119,15 +129,19 @@ class HTTPSExportTests(unittest.TestCase):
         for call in http.call_args_list:
             self.assertEqual(call.kwargs["timeout"], (10, 30))
             self.assertFalse(call.kwargs["allow_redirects"])
+            self.assertEqual(call.kwargs["headers"], {
+                "User-Agent": "Mozilla/5.0", "Origin": "https://app.famzoo.com",
+                "Referer": ROOT + "f?p=197:101", "X-Requested-With": "XMLHttpRequest",
+            })
+            if call.args[1] == "GET":
+                self.assertNotIn("data", call.kwargs)
+                self.assertNotIn("dummy-password", repr(call.kwargs))
         credentials = http.call_args_list[1].kwargs
         self.assertEqual(credentials["data"], {
             "p_request": "APPLICATION_PROCESS=FZ_AJAX_PG_SIGNIN_SIGNIN", "p_instance": "9876543210",
             "p_flow_id": "197", "p_flow_step_id": "101", "x01": "synthetic-family",
             "x02": "synthetic-member", "x03": "dummy-password", "x04": "N",
         })
-        self.assertEqual(credentials["headers"], {"Origin": "https://app.famzoo.com",
-                                                  "Referer": ROOT + "f?p=197:101",
-                                                  "X-Requested-With": "XMLHttpRequest"})
 
     def test_refused_signin_does_not_retry_or_show_provider_payload(self):
         refusal = response('{"fieldErrors":["dummy-password"],"url":"f?p=197:70:1234567890"}')
@@ -153,10 +167,10 @@ class HTTPSExportTests(unittest.TestCase):
     def test_unknown_second_account_stops_before_downloading_first(self):
         self.config.famzoo_account_names[1] = "missing"
         with patch("requests.Session.request",
-                   side_effect=[self.login_page, self.signin, page()]) as http:
+                   side_effect=[self.login_page, self.signin, self.bootstrap, page()]) as http:
             with self.assertRaisesRegex(ValueError, "matched 0 accounts"):
                 fetch_transactions(self.config, self.start)
-        self.assertEqual(http.call_count, 3)
+        self.assertEqual(http.call_count, 4)
 
     def test_false_account_or_date_echo_never_downloads_csv(self):
         for filtered, error in [(page("2"), "requested account"),
@@ -167,10 +181,10 @@ class HTTPSExportTests(unittest.TestCase):
                                 (response("<title>Sign In</title>"), "account selector"),
                                 (page(action="unexpected"), "spreadsheet download")]:
             with self.subTest(error=error), patch("requests.Session.request",
-                    side_effect=[self.login_page, self.signin, page(), filtered]) as http:
+                    side_effect=[self.login_page, self.signin, self.bootstrap, page(), filtered]) as http:
                 with self.assertRaisesRegex(ValueError, error):
                     fetch_transactions(self.config, self.start)
-                self.assertEqual(http.call_count, 4)
+                self.assertEqual(http.call_count, 5)
 
     def test_second_export_failure_never_reaches_ynab_or_writes_state(self):
         cases = [(response("<title>Sign In</title>"), "did not return CSV"),
@@ -185,7 +199,7 @@ class HTTPSExportTests(unittest.TestCase):
                  patch("main.Config.from_env", return_value=self.config), \
                  patch("main.YNABClient", side_effect=AssertionError("unexpected YNAB access")) as ynab, \
                  patch("requests.Session.request", side_effect=[
-                     self.login_page, self.signin, page(), page(), response(CSV, "text/csv"), page("2"), bad_csv
+                     self.login_page, self.signin, self.bootstrap, page(), page(), response(CSV, "text/csv"), page("2"), bad_csv
                  ]) as http:
                 result = runner.invoke(cli, ["sync", "--since", "2020-11-01"])
                 self.assertEqual(result.exit_code, 1, result.output)
@@ -193,7 +207,7 @@ class HTTPSExportTests(unittest.TestCase):
                 self.assertNotIn("private body", result.output)
                 self.assertNotIn("No transactions", result.output)
                 self.assertFalse(Path(".famzoo_sync_state.json").exists())
-                self.assertEqual(http.call_count, 7)
+                self.assertEqual(http.call_count, 8)
                 ynab.assert_not_called()
 
 
@@ -242,12 +256,12 @@ class HTTPSExportTests(unittest.TestCase):
         identities = []
         for provider_id in ("1", "rotated-option"):
             with patch("requests.Session.request", side_effect=[
-                self.login_page, self.signin, page(first_id=provider_id),
+                self.login_page, self.signin, self.bootstrap, page(first_id=provider_id),
                 page(first_id=provider_id, selected=provider_id), response(CSV, "text/csv"),
             ]) as http:
                 [tx], _ = fetch_transactions(self.config, self.start)
             identities.append((tx.source_card, tx.transaction_id))
-            self.assertIn(f":{provider_id},", http.call_args_list[3].args[1])
+            self.assertIn(f":{provider_id},", http.call_args_list[4].args[1])
         self.assertEqual(identities[0], identities[1])
 
     def test_duplicate_suffix_fails_before_any_export(self):
@@ -256,7 +270,74 @@ class HTTPSExportTests(unittest.TestCase):
         discovery = response('<select id="P17_ACCOUNTS">'
                              '<option value="1">Primary 1111</option>'
                              '<option value="2">Secondary 1111</option></select>')
-        with patch("requests.Session.request", side_effect=[self.login_page, self.signin, discovery]) as http:
+        with patch("requests.Session.request", side_effect=[self.login_page, self.signin, self.bootstrap, discovery]) as http:
             with self.assertRaisesRegex(ValueError, "unique four-digit suffix"):
                 fetch_transactions(self.config, self.start)
-        self.assertEqual(http.call_count, 3)
+        self.assertEqual(http.call_count, 4)
+
+
+    def test_signin_post_never_follows_redirects_or_resends_credentials(self):
+        for code in (301, 302, 303, 307, 308):
+            with self.subTest(code=code), patch("requests.Session.request", side_effect=[
+                self.login_page, self.redirect("/ords/f?p=197:70:2234567890", code),
+            ]) as http:
+                with self.assertRaisesRegex(ValueError, f"sign-in failed .*HTTP {code}"):
+                    fetch_transactions(self.config, self.start)
+                self.assertEqual(http.call_count, 2)
+                self.assertEqual(http.call_args.args[:2], ("POST", ROOT + "wwv_flow.show"))
+                self.assertFalse(http.call_args.kwargs["allow_redirects"])
+
+    def test_unsafe_bootstrap_redirects_never_reach_state_or_ynab(self):
+        for target in (
+            "https://outside.example/ords/f?p=197:70:2234567890",
+            "http://app.famzoo.com/ords/f?p=197:70:2234567890",
+            "//app.famzoo.com:443/ords/f?p=197:70:2234567890",
+            "https://app.famzoo.com@outside.example/ords/f?p=197:70:2234567890",
+            "/ords/wwv_flow.show?p=197:70:2234567890",
+            "/ords/f?p=197:101:2234567890",
+            "/ords/f?p=197:17:2234567890",
+            "/ords/f?p=197:70:2234567890:ACTION",
+            "/ords/f?p=197:70:2234567890:%46LOW_EXCEL_OUTPUT_R123_en-us",
+            "/ords/f?p=197:70:2234567890::::ITEM:VALUE",
+            "/ords/f?p=197:70:2234567890&p=197:70:3234567890",
+            "/ords/f?p=197:70:2234567890#fragment",
+            "",
+        ):
+            runner = CliRunner()
+            with self.subTest(target=target), runner.isolated_filesystem(), patch(
+                "main.Config.from_env", return_value=self.config
+            ), patch("main.YNABClient", side_effect=AssertionError("unexpected YNAB access")) as ynab, patch(
+                "requests.Session.request", side_effect=[self.login_page, self.signin, self.redirect(target)]
+            ) as http:
+                result = runner.invoke(cli, ["sync", "--since", "2020-11-01"])
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertIn("unsafe navigation redirect", result.output)
+                self.assertFalse(Path(".famzoo_sync_state.json").exists())
+                self.assertEqual(http.call_count, 3)
+                ynab.assert_not_called()
+
+    def test_bootstrap_rejects_redirect_loop_and_limits_distinct_hops(self):
+        for locations, total in (
+            (["?p=197:70:2234567890", "?p=197:70:1234567890"], 4),
+            ([f"?p=197:70:{n}" for n in range(2234567890, 2234567895)], 7),
+        ):
+            with self.subTest(locations=locations), patch("requests.Session.request", side_effect=[
+                self.login_page, self.signin, *(self.redirect(url) for url in locations),
+            ]) as http:
+                with self.assertRaisesRegex(ValueError, "navigation redirect limit reached"):
+                    fetch_transactions(self.config, self.start)
+                self.assertEqual(http.call_count, total)
+
+    def test_accounts_filters_and_downloads_do_not_follow_redirects(self):
+        for preceding, stage in (
+            ([], "transactions page"),
+            ([page()], "filtered transactions page"),
+            ([page(), page()], "spreadsheet download"),
+        ):
+            with self.subTest(stage=stage), patch("requests.Session.request", side_effect=[
+                self.login_page, self.signin, self.bootstrap, *preceding,
+                self.redirect("f?p=197:70:2234567890"),
+            ]) as http:
+                with self.assertRaisesRegex(ValueError, f"{stage} failed .*HTTP 302"):
+                    fetch_transactions(self.config, self.start)
+                self.assertEqual(http.call_count, 4 + len(preceding))

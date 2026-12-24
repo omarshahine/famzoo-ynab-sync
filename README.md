@@ -42,26 +42,25 @@ pip install -r requirements.txt
 
 ### 4. Configure environment variables
 
-Copy the example environment file and edit it with your credentials:
+Copy the example environment file and edit it with your non-secret settings:
 
 ```bash
 cp .env.example .env
 ```
 
-Edit `.env` with your actual values:
+Scheduled runs use `with-secrets` for `FAMZOO_PASSWORD` and `YNAB_API_KEY`.
+For manual runs, supply the password and either `YNAB_API_TOKEN` or
+`YNAB_API_KEY` in the command environment.
+
+Set these values in `.env`:
 
 ```
-# FamZoo Credentials
+# FamZoo Sign-in Names
 FAMZOO_FAMILY_NAME=YourFamilyName
 FAMZOO_MEMBER_NAME=YourMemberName
-FAMZOO_PASSWORD=your_password
 
 # FamZoo Account Name (see "Finding Your FamZoo Account Name" below)
 FAMZOO_ACCOUNT_NAME=Kids Spending
-
-# YNAB Credentials
-# Get your API token from: https://app.ynab.com/settings/developer
-YNAB_API_TOKEN=your_ynab_api_token
 
 # YNAB Budget and Account IDs
 # Use 'list-budgets' and 'list-accounts' commands to find these
@@ -100,7 +99,7 @@ The tool does a partial match, so you just need enough of the name to uniquely i
 
 ### Multiple cards:
 
-To sync several family members' cards into the same YNAB account, separate the names with `;`, e.g. `FAMZOO_ACCOUNT_NAME=***1234;***5678`. Prefer the card's last four digits: FamZoo relabels a card's `(Owner)` when it's reassigned. Each name must match exactly one FamZoo account or the sync stops with the list of available accounts. Money moved between two listed cards (same-day, equal and opposite transfers) is skipped on both sides, since it nets to zero in YNAB; transfers from any other account still become transfers to `YNAB_TRANSFER_ACCOUNT_ID`.
+To sync several family members' cards into the same YNAB account, separate the names with `;`, e.g. `FAMZOO_ACCOUNT_NAME=***1234;***5678`. Prefer the card's last four digits: FamZoo relabels a card's `(Owner)` when it's reassigned. Each name must match exactly one FamZoo account. If a match is missing or ambiguous, the sync reports the number of matches. Check the setting against the account dropdown in FamZoo. Money moved between two listed cards (same-day, equal and opposite transfers) is skipped on both sides, since it nets to zero in YNAB; transfers from any other account still become transfers to `YNAB_TRANSFER_ACCOUNT_ID`.
 
 ## Usage
 
@@ -159,7 +158,7 @@ Sync transactions from FamZoo to YNAB.
 
 Options:
 - `--dry-run`: Show what would be synced without making changes (reads YNAB to preview transfer links)
-- `--max-pages N`: Accepted for compatibility. The CSV includes the full requested range.
+- `--max-pages N`: Accepted for compatibility. Transactions are downloaded as CSV.
 - `--force`: Sync all transactions, ignoring tracking state
 - `--since DATE`: Only sync transactions after this date (formats: YYYY-MM-DD, MM/DD/YYYY)
 
@@ -195,7 +194,9 @@ from the launch agent's `PATH` and requests only `FAMZOO_PASSWORD` and
 the working and log paths. Manual commands can still read credentials from
 their environment.
 
-Scheduled output shows stage names and counts as they happen. The CLI gets
+The sync requests and verifies a 1,000-row export setting. Reaching that limit
+stops the sync because the CSV may be truncated. Scheduled output shows stage
+names, counts, and sanitized errors as they happen. The CLI gets
 five minutes, followed by a short process cleanup window and a bounded
 notification attempt. A timeout exits nonzero without retrying. If it occurs
 during YNAB writes, reconcile the destination and local state before running
@@ -323,9 +324,11 @@ Add a cron job to run daily:
 crontab -e
 ```
 
-Add this line (runs at 8 AM daily):
-```
-0 8 * * * /Users/YOUR_USERNAME/GitHub/famzoo-ynab-sync/famzoo-sync.sh sync >> /Users/YOUR_USERNAME/GitHub/famzoo-ynab-sync/logs/sync.log 2>&1
+Set the path to include your `with-secrets` installation. Replace the username and adjust the checkout path for your machine. The job changes into that checkout so it uses the intended configuration and state.
+
+```cron
+PATH=/Users/YOUR_USERNAME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
+0 8 * * * cd /Users/YOUR_USERNAME/GitHub/famzoo-ynab-sync && ./famzoo-sync.sh --scheduled sync >> logs/sync.log 2>&1
 ```
 
 ## Payee Name Normalization
@@ -394,7 +397,7 @@ pip install -r requirements.txt
 
 ### FamZoo login fails
 
-1. Verify your credentials in `.env`
+1. Verify the sign-in names in `.env` and the credentials supplied to the wrapper
 2. Try running `./famzoo-sync.sh test-famzoo` to debug
 3. If FamZoo rejects sign-in or does not confirm the requested account and dates, the sync stops before contacting YNAB.
 
@@ -430,7 +433,7 @@ After each sync, `famzoo-sync.sh` sends a notification via the macOS Shortcuts a
 |----------|-------------|
 | Transactions synced | `FamZoo Sync: Created N new transactions` |
 | Nothing new | `FamZoo Sync: No new transactions` |
-| Error | `FamZoo Sync Error: <details>` |
+| Error | `FamZoo Sync Error: <sanitized reason or exit status>` |
 
 ### Setup
 

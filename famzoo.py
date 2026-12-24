@@ -55,6 +55,7 @@ class FamZooScraper:
     LOGIN_PAGE = "f?p=197:101"
     REQUEST_TIMEOUT = (10, 30)  # Connect and read, respectively.
     DATE_FORMAT = "%m/%d/%Y"
+    EXPORT_ROW_LIMIT = 1000
     EXPORT_COLUMNS = {"Transaction Date", "Description", "Memo", "Amount"}
     EXPORT_ACTION = re.compile(r"[?&]widgetAction=(FLOW_EXCEL_OUTPUT_R[A-Za-z0-9_]+_en-us)(?=[&#]|$)")
 
@@ -163,8 +164,8 @@ class FamZooScraper:
         if start > end:
             raise ValueError("FamZoo start date is after the end date.")
         tx_path = f"f?p=197:17:{self._session_id}"
-        filters = (f"P17_ACCOUNTS,P17_START_DATE,P17_END_DATE:{quote(account_id, safe='')},"
-                   f"{start:{self.DATE_FORMAT}},{end:{self.DATE_FORMAT}}")
+        filters = (f"P17_ACCOUNTS,P17_START_DATE,P17_END_DATE,P17_ROWS:{quote(account_id, safe='')},"
+                   f"{start:{self.DATE_FORMAT}},{end:{self.DATE_FORMAT}},{self.EXPORT_ROW_LIMIT}")
         page = self._html_page(f"{tx_path}::::{filters}", "filtered transactions page")
         selection = self._account_select(page).select("option[selected]")
         if (len(selection) != 1 or selection[0].get("value") != account_id
@@ -173,6 +174,10 @@ class FamZooScraper:
         if (self._echoed_date(page, "P17_START_DATE") != start
                 or self._echoed_date(page, "P17_END_DATE") != end):
             raise ValueError("FamZoo did not confirm both requested dates.")
+
+        limits = page.select("select#P17_ROWS option[selected]")
+        if len(limits) != 1 or limits[0].get("value") != str(self.EXPORT_ROW_LIMIT):
+            raise ValueError("FamZoo did not confirm the requested export row limit.")
 
         links = [a["href"] for a in page.select("a[href]")
                  if a.get_text(" ", strip=True) == "Download Spreadsheet"]
@@ -186,7 +191,8 @@ class FamZooScraper:
             contents = response.content.decode("utf-8-sig")
         except UnicodeError:
             raise ValueError("FamZoo CSV is not valid UTF-8.") from None
-        transactions = self._parse_csv(io.StringIO(contents, newline=""), self.EXPORT_COLUMNS)
+        transactions = self._parse_csv(io.StringIO(contents, newline=""), self.EXPORT_COLUMNS,
+                                       row_limit=self.EXPORT_ROW_LIMIT)
         for tx in transactions:
             if not start <= tx.date.date() <= end:
                 raise ValueError("FamZoo CSV includes a transaction outside the confirmed dates.")
@@ -206,7 +212,7 @@ class FamZooScraper:
             return cls._parse_csv(data, {"Transaction Date", "Description", "Amount"}, collisions)
 
     @classmethod
-    def _parse_csv(cls, data, required, collisions=None):
+    def _parse_csv(cls, data, required, collisions=None, *, row_limit=None):
         transactions = []
         seen = {}
         reader = csv.DictReader(data, strict=True)
@@ -216,7 +222,9 @@ class FamZooScraper:
                 raise ValueError("FamZoo CSV is missing required transaction columns.")
             if len(fields) != len(set(fields)):
                 raise ValueError("FamZoo CSV repeats a column.")
-            for row in reader:
+            for count, row in enumerate(reader, start=1):
+                if row_limit is not None and count >= row_limit:
+                    raise ValueError("FamZoo CSV reached the export row limit. Use a shorter date range.")
                 if None in row or None in row.values():
                     raise ValueError(f"Invalid FamZoo CSV row {reader.line_num}")
                 try:

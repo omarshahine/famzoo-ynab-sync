@@ -168,7 +168,7 @@ class TransferLinkTests(unittest.TestCase):
                                  ynab_budget_id="budget", ynab_account_id=FAMZOO,
                                  ynab_transfer_account_id=CHECKING)
         client = FakeClient([])
-        client.test_connection = lambda: True
+        client.test_connection = lambda **kwargs: True
         with CliRunner().isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
              patch("main.fetch_transactions", return_value=([replacement, distinct, unrelated], [])), \
              patch("main.YNABClient", return_value=client):
@@ -211,7 +211,7 @@ class TransferLinkTests(unittest.TestCase):
                                  ynab_budget_id="budget", ynab_account_id=FAMZOO,
                                  ynab_transfer_account_id=CHECKING)
         client = FakeClient([])
-        client.test_connection = lambda: True
+        client.test_connection = lambda **kwargs: True
         with CliRunner().isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
              patch("main.fetch_transactions", return_value=([out, late, unrelated], [])), \
              patch("main.YNABClient", return_value=client):
@@ -229,7 +229,7 @@ class TransferLinkTests(unittest.TestCase):
                                  ynab_transfer_account_id=CHECKING)
         row = existing("bank", 19, 2000.0, cleared="uncleared")
         client = FakeClient([row])
-        client.test_connection = lambda: True
+        client.test_connection = lambda **kwargs: True
         with CliRunner().isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
              patch("main.fetch_transactions", return_value=([fz(20, 2000.0, DEPOSIT)], [])), \
              patch("main.YNABClient", return_value=client):
@@ -255,7 +255,7 @@ class TransferLinkTests(unittest.TestCase):
                 def make_client(**kwargs):
                     client = FakeClient([row])
                     client.untagged_transfer_claims = kwargs.get("untagged_transfer_claims", {})
-                    client.test_connection = lambda: True
+                    client.test_connection = lambda **kwargs: True
                     clients.append(client)
                     return client
 
@@ -380,6 +380,89 @@ class RequestDeadlineTests(unittest.TestCase):
             self.assertEqual(next_run.exit_code, 0, next_run.output)
             self.assertIn("No new transactions to sync", next_run.output)
             self.assertEqual(len(posts), 2)
+
+
+    def test_create_replies_require_each_import_id_exactly_once(self):
+        client = YNABClient("synthetic-token", "synthetic-budget", "synthetic-account")
+        batch = [client.famzoo_to_ynab(fz(20, -5, "SYNTHETIC FIRST")),
+                 client.famzoo_to_ynab(fz(21, -7, "SYNTHETIC SECOND"))]
+        first, second = [tx.import_id for tx in batch]
+        created, duplicate = {"import_id": first}, second
+        for result in ({}, {"transactions": [created]}, {"duplicate_import_ids": [second, second]},
+                       {"transactions": [created], "duplicate_import_ids": ["unexpected"]},
+                       {"transactions": [{"id": "internal-id"}], "duplicate_import_ids": [second]},
+                       {"transactions": [created], "duplicate_import_ids": second}):
+            with self.subTest(result=result), patch.object(client, "_make_request", return_value={"data": result}):
+                with self.assertRaisesRegex(ValueError, "did not acknowledge every submitted import ID"):
+                    client.create_transactions(batch)
+        result = {"transactions": [created], "duplicate_import_ids": [duplicate]}
+        with patch.object(client, "_make_request", return_value={"data": result}):
+            self.assertEqual(client.create_transactions(batch), result)
+
+    def test_partial_create_reply_does_not_persist_imports_or_settlements(self):
+        pending = fz(19, -4, "TEST SHOP SEATTLE USA")
+        settled = fz(19, -4, "TEST SHOP SEATTLE WA")
+        first, second = fz(20, -5, "SYNTHETIC FIRST"), fz(21, -7, "SYNTHETIC SECOND")
+        config = SimpleNamespace(famzoo_account_names=["synthetic-card"], ynab_api_token="synthetic-token",
+                                 ynab_budget_id="synthetic-budget", ynab_account_id="synthetic-account",
+                                 ynab_transfer_account_id=None)
+        client = YNABClient("synthetic-token", "synthetic-budget", "synthetic-account")
+        known = client.famzoo_to_ynab(first).import_id
+        later = client.famzoo_to_ynab(second).import_id
+
+        runner = CliRunner()
+        with runner.isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions", return_value=([settled, first, second], [pending.account])), \
+             patch.object(YNABClient, "_make_request", side_effect=[
+                 {"data": {}}, {"data": {"transactions": [{"import_id": known}]}},
+                 {"data": {}}, {"data": {"transactions": [{"import_id": later}], "duplicate_import_ids": [known]}},
+             ]) as request:
+            tracker = TransactionTracker()
+            tracker.set_first_sync_date(datetime(2026, 11, 1))
+            tracker.mark_imported([pending])
+            before = Path(tracker.state_file).read_bytes()
+            failure = runner.invoke(cli, ["sync"])
+            self.assertEqual(failure.exit_code, 1, failure.output)
+            self.assertIn("did not acknowledge every submitted import ID", failure.output)
+            self.assertEqual(Path(tracker.state_file).read_bytes(), before)
+
+            retry = runner.invoke(cli, ["sync"])
+            self.assertEqual(retry.exit_code, 0, retry.output)
+            self.assertEqual(request.call_args_list[1], request.call_args_list[3])
+            self.assertIn("Recognized 1 previously imported settled charges", retry.output)
+            state = TransactionTracker().state
+            self.assertEqual(state.imported_transaction_ids,
+                             [pending.transaction_id, settled.transaction_id, first.transaction_id, second.transaction_id])
+            self.assertEqual(state.total_imported, 3)
+            self.assertEqual(len(state.imported_settle_keys), 3)
+
+
+    def test_duplicate_ids_in_create_plan_stop_before_any_write(self):
+        client = YNABClient("synthetic-token", "synthetic-budget", "synthetic-account")
+        first, second = fz(20, -5, "DUPLICATE SYNTHETIC MERCHANT"), fz(20, -5, "DUPLICATE SYNTHETIC MERCHANT")
+        second.transaction_id += "_2222"
+        second.account = "***2222"
+        with patch.object(client, "_make_request") as request:
+            with self.assertRaisesRegex(ValueError, "share a YNAB import ID"):
+                client.sync_famzoo_transactions([first, second])
+            request.assert_not_called()
+
+    def test_no_write_needed_still_persists_legacy_settle_seed(self):
+        tx = fz(20, -5, "SYNTHETIC MERCHANT")
+        config = SimpleNamespace(famzoo_account_names=["synthetic-card"],
+                                 ynab_budget_id="synthetic-budget", ynab_account_id="synthetic-account")
+        runner = CliRunner()
+        with runner.isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions", return_value=([tx], [tx.account])), \
+             patch("main.YNABClient", side_effect=AssertionError("unexpected YNAB access")):
+            tracker = TransactionTracker()
+            tracker.set_first_sync_date(datetime(2026, 11, 1))
+            tracker.mark_imported([tx])
+            tracker.state.imported_settle_keys = None
+            tracker.save()
+            result = runner.invoke(cli, ["sync"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(len(TransactionTracker().state.imported_settle_keys), 1)
 
 
 if __name__ == "__main__":

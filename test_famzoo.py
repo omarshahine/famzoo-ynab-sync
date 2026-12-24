@@ -68,7 +68,7 @@ def response(content, media="text/html", status=200):
     return reply
 
 
-def page(selected="1", start=START, end=END, action=ACTION):
+def page(selected="1", start=START, end=END, action=ACTION, rows="1000"):
     return response(
         '<select id="P17_ACCOUNTS">'
         f'<option value="1" {"selected" if selected == "1" else ""}>Test card 1111</option>'
@@ -76,6 +76,7 @@ def page(selected="1", start=START, end=END, action=ACTION):
         '</select>'
         f'<input id="P17_START_DATE_input" value="{start}">'
         f'<input id="P17_END_DATE_input" value="{end}">'
+        f'<select id="P17_ROWS"><option value="{rows}" selected>Rows</option></select>'
         f'<a href="f?dummy=1&amp;widgetAction={action}">Download Spreadsheet</a>'
     )
 
@@ -104,11 +105,11 @@ class HTTPSExportTests(unittest.TestCase):
         ).transaction_id
         self.assertEqual([tx.transaction_id for tx in txs], [legacy_id, f"{legacy_id}_2222"])
 
-        filters = "P17_ACCOUNTS,P17_START_DATE,P17_END_DATE"
+        filters = "P17_ACCOUNTS,P17_START_DATE,P17_END_DATE,P17_ROWS"
         self.assertEqual([call.args[1:] for call in http.call_args_list], [
             ("GET", ROOT + "f?p=197:101"), ("POST", ROOT + "wwv_flow.show"), ("GET", ROOT + TX),
-            ("GET", f"{ROOT}{TX}::::{filters}:1,{START},{END}"), ("GET", f"{ROOT}{TX}:{ACTION}"),
-            ("GET", f"{ROOT}{TX}::::{filters}:2,{START},{END}"), ("GET", f"{ROOT}{TX}:{ACTION}"),
+            ("GET", f"{ROOT}{TX}::::{filters}:1,{START},{END},1000"), ("GET", f"{ROOT}{TX}:{ACTION}"),
+            ("GET", f"{ROOT}{TX}::::{filters}:2,{START},{END},1000"), ("GET", f"{ROOT}{TX}:{ACTION}"),
         ])
         session = http.call_args_list[0].args[0]
         self.assertTrue(all(call.args[0] is session for call in http.call_args_list))
@@ -161,6 +162,7 @@ class HTTPSExportTests(unittest.TestCase):
                                 (page(start="11/02/2020"), "requested dates"),
                                 (page(end="11/22/2020"), "requested dates"),
                                 (page(end=""), "requested dates"),
+                                (page(rows="100"), "requested export row limit"),
                                 (response("<title>Sign In</title>"), "account selector"),
                                 (page(action="unexpected"), "spreadsheet download")]:
             with self.subTest(error=error), patch("requests.Session.request",
@@ -170,7 +172,9 @@ class HTTPSExportTests(unittest.TestCase):
                 self.assertEqual(http.call_count, 4)
 
     def test_second_export_failure_never_reaches_ynab_or_writes_state(self):
-        cases = [(response("<title>Sign In</title>"), "did not return CSV"),
+        capped_csv = HEADER + ("11/20/2020,SYNTHETIC PENDING,,0\n" * 1000)
+        cases = [(response(capped_csv, "text/csv"), "reached the export row limit"),
+                 (response("<title>Sign In</title>"), "did not return CSV"),
                  (response("<html>unexpected</html>", "text/csv"), "missing required transaction columns"),
                  (response("Transaction Date,Description,Amount\n", "text/csv"), "missing required transaction columns"),
                  (response(CSV + "bad-date,INVALID,,-2\n", "text/csv"), "Invalid FamZoo CSV row"),

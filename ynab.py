@@ -95,7 +95,8 @@ class YNABClient:
         if response.status_code == 404:
             raise ValueError("YNAB budget or account not found.")
         if not 200 <= response.status_code < 300:
-            raise ValueError(f"YNAB request failed (HTTP {response.status_code}).{result_unknown}")
+            unknown = result_unknown if response.status_code >= 500 else ""
+            raise ValueError(f"YNAB request failed (HTTP {response.status_code}).{unknown}")
         try:
             result = response.json()
         except ValueError:
@@ -104,13 +105,15 @@ class YNABClient:
             raise ValueError(f"YNAB returned an invalid response.{result_unknown}")
         return result
 
-    def test_connection(self) -> bool:
+    def test_connection(self, *, raise_errors=False) -> bool:
         """Test the API connection and validate budget/account."""
         try:
             # Test by fetching budget info
             self._make_request("GET", f"/budgets/{self.budget_id}")
             return True
-        except Exception:
+        except ValueError:
+            if raise_errors:
+                raise
             return False
 
     def get_budgets(self) -> list[dict]:
@@ -126,15 +129,26 @@ class YNABClient:
     def create_transactions(self, transactions: list[YNABTransaction]) -> dict:
         """Create multiple transactions in YNAB."""
         if not transactions:
-            return {"created": [], "duplicates": []}
+            return {"transactions": [], "duplicate_import_ids": []}
 
         endpoint = f"/budgets/{self.budget_id}/transactions"
         data = {
             "transactions": [t.to_dict() for t in transactions]
         }
 
-        response = self._make_request("POST", endpoint, data)
-        return response.get("data", {})
+        result = self._make_request("POST", endpoint, data)["data"]
+        created = result.get("transactions", [])
+        duplicates = result.get("duplicate_import_ids", [])
+        message = "YNAB did not acknowledge every submitted import ID. The write outcome is unknown."
+        if not isinstance(created, list) or not isinstance(duplicates, list):
+            raise ValueError(message)
+        acknowledged = [row.get("import_id") for row in created if isinstance(row, dict)] + duplicates
+        expected = {tx.import_id for tx in transactions}
+        if (len(acknowledged) != len(created) + len(duplicates)
+                or any(not isinstance(import_id, str) for import_id in acknowledged)
+                or len(acknowledged) != len(transactions) or set(acknowledged) != expected):
+            raise ValueError(message)
+        return result
 
     def get_account_transactions(self, since: date) -> list[dict]:
         """Transactions in the FamZoo YNAB account on or after `since` (read-only)."""
@@ -230,6 +244,9 @@ class YNABClient:
             return 0, 0, 0
 
         plan = self.last_plan = self.plan_sync(famzoo_transactions)
+
+        if len({tx.import_id for tx in plan.to_create}) != len(plan.to_create):
+            raise ValueError("Multiple transactions share a YNAB import ID. Review them before syncing.")
 
         # Claim the transfers the bank feed already imported instead of adding a second pair.
         self.update_transactions(plan.updates())

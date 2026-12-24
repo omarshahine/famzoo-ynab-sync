@@ -98,7 +98,7 @@ class TransactionTracker:
             raise ValueError("Invalid sync state; restore a valid backup before syncing")
         return SyncState.from_dict(data)
 
-    def _save_state(self):
+    def save(self):
         """Save state atomically unless this run is a preview."""
         if self.read_only:
             return
@@ -124,7 +124,7 @@ class TransactionTracker:
         self.check_destination(budget_id, account_id)
         if self.state.destination is None:
             self.state.destination = [budget_id, account_id]
-            self._save_state()
+            self.save()
 
     def is_imported(self, transaction: FamZooTransaction) -> bool:
         """Check if a transaction has already been imported."""
@@ -137,7 +137,7 @@ class TransactionTracker:
         return self.split_new_transactions(transactions)[0]
 
     def split_new_transactions(
-        self, transactions: list[FamZooTransaction]
+        self, transactions: list[FamZooTransaction], *, persist_seed: bool = True
     ) -> tuple[list[FamZooTransaction], list[FamZooTransaction]]:
         """Return (new, resettled) from a full fetch since the floor date.
 
@@ -148,7 +148,8 @@ class TransactionTracker:
         if self.state.imported_settle_keys is None:
             # First run with settle keys: seed from what's already imported.
             self.state.imported_settle_keys = [settle_key(tx) for tx in transactions if self.is_imported(tx)]
-            self._save_state()
+            if persist_seed:
+                self.save()
         imported = Counter(self.state.imported_settle_keys)
         known = Counter(settle_key(tx) for tx in transactions if self.is_imported(tx))
         unseen = Counter(settle_key(tx) for tx in transactions if not self.is_imported(tx))
@@ -169,7 +170,7 @@ class TransactionTracker:
         return new, resettled
 
     def mark_imported(self, transactions: list[FamZooTransaction], resettled: bool = False,
-                      untagged_transfer_claims: Optional[dict[str, str]] = None):
+                      untagged_transfer_claims: Optional[dict[str, str]] = None, *, persist: bool = True):
         """Mark transactions as imported.
 
         resettled=True records the IDs only: the purchase itself was already
@@ -210,8 +211,8 @@ class TransactionTracker:
         if not resettled:
             self.state.total_imported += len(new_transactions)
 
-        # Save state
-        self._save_state()
+        if persist:
+            self.save()
 
     def get_last_sync_info(self) -> dict:
         """Get information about the last sync."""
@@ -244,11 +245,11 @@ class TransactionTracker:
         """Set the fixed floor date for fetching transactions (only if not already set)."""
         if not self.state.first_sync_date:
             self.state.first_sync_date = date.strftime("%Y-%m-%d")
-            self._save_state()
+            self.save()
 
     def reset(self):
         """Reset tracking state."""
         destination = self.state.destination
         self.state = SyncState.empty()
         self.state.destination = destination
-        self._save_state()
+        self.save()

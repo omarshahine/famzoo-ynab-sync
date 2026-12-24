@@ -57,7 +57,7 @@ def require_no_holds(tracker, transfer_holds=0):
 def fetch_transactions(config, since_date=None, max_pages=5):
     """Fetch all configured cards before returning any transactions.
 
-    max_pages is retained for CLI callers. The export includes the full range.
+    max_pages is retained for CLI callers. The export has its own row limit.
     """
     names = config.famzoo_account_names
     if not names:
@@ -80,7 +80,7 @@ def fetch_transactions(config, since_date=None, max_pages=5):
             txs = famzoo.get_transactions(account, start_date=since_date, end_date=end_date)
             label = account[1]
             labels.append(label)
-            print_status(f"{label}: {len(txs)} transactions", "info")
+            print_status(f"FamZoo export {index} returned {len(txs)} transactions.", "info")
             last4 = "".join(ch for ch in label if ch.isdigit())[-4:]
             for tx in txs:
                 # Preserve existing IDs when the same purchase appears on two cards.
@@ -142,7 +142,7 @@ def bind_destination(ctx, budget_id, account_id):
 
 @cli.command()
 @click.option("--dry-run", is_flag=True, help="Show what would be synced without making changes")
-@click.option("--max-pages", default=5, help="Accepted for compatibility. The CSV includes the full requested range.")
+@click.option("--max-pages", default=5, help="Accepted for compatibility. Transactions are downloaded as CSV.")
 @click.option("--force", is_flag=True, help="Sync all transactions, ignoring tracking state")
 @click.option("--since", default=None, help="Only sync transactions after this date (YYYY-MM-DD)")
 @click.option("--hold-unverified-transfers", is_flag=True,
@@ -203,7 +203,8 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
         print_status(f"Found {len(transactions)} transactions in FamZoo", "info")
 
         # Filter out already imported transactions
-        new_transactions, resettled = tracker.split_new_transactions(transactions)
+        seed_needed = tracker.state.imported_settle_keys is None
+        new_transactions, resettled = tracker.split_new_transactions(transactions, persist_seed=False)
         # Include unsettled rewrites in the hold: neither side is safe to mark
         # imported until the opposite card and direction are confirmed.
         transfer_holds = len({tx.transaction_id for tx in (transactions if force else new_transactions + resettled)
@@ -213,16 +214,16 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
         if force:
             new_transactions = [tx for tx in transactions
                                 if tx.transaction_id not in tracker.settlement_holds | possible]
+            resettled = []
             print_status("Force mode: replaying transactions outside settlement review", "warning")
-        else:
-            if resettled:
-                print_status(f"Skipped {len(resettled)} charges re-described by FamZoo when they settled "
-                             "(already imported while pending)", "info")
-                if not dry_run:
-                    tracker.mark_imported(resettled, resettled=True)
 
         if not new_transactions:
             require_no_holds(tracker, transfer_holds)
+            if resettled:
+                tracker.mark_imported(resettled, resettled=True)
+                print_status(f"Recognized {len(resettled)} previously imported settled charges.", "info")
+            elif seed_needed:
+                tracker.save()
             print_status("No new transactions to sync.", "success")
             return
 
@@ -251,13 +252,16 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
         )
 
         # Test YNAB connection
-        if not ynab.test_connection():
+        if not ynab.test_connection(raise_errors=True):
             print_status("Failed to connect to YNAB. Check your API token and budget ID.", "error")
             sys.exit(1)
 
         print_status("Successfully connected to YNAB!", "success")
 
         if dry_run:
+            if resettled:
+                print_status(f"Found {len(resettled)} pending charges already imported under a different description.",
+                             "info")
             # Read-only: shows which transfers the bank feed already brought into YNAB.
             plan = ynab.plan_sync(to_create) if to_create else None
             for link in (plan.links if plan else []):
@@ -276,13 +280,16 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
         print_status("Syncing transactions to YNAB...", "info")
         created, duplicates, linked = ynab.sync_famzoo_transactions(to_create)
 
-        # Update tracker
+        # Persist verified settlements and imports together, after YNAB acknowledges the batch.
+        tracker.mark_imported(resettled, resettled=True, persist=False)
         tracker.mark_imported(new_transactions, untagged_transfer_claims={
             link.existing["id"]: link.new.import_id
             for link in (ynab.last_plan.links if ynab.last_plan else []) if link.untagged
         })
 
         # Report results
+        if resettled:
+            print_status(f"Recognized {len(resettled)} previously imported settled charges.", "info")
         print_status(f"Created {created} new transactions in YNAB", "success")
         if linked:
             print_status(f"Linked {linked} transfers already imported by the bank feed", "info")
@@ -470,7 +477,7 @@ def skip(ctx):
 
 
 @cli.command()
-@click.option("--max-pages", default=3, help="Accepted for compatibility. The CSV includes the full requested range.")
+@click.option("--max-pages", default=3, help="Accepted for compatibility. Transactions are downloaded as CSV.")
 @click.pass_context
 def test_famzoo(ctx, max_pages):
     """Test FamZoo connection and fetch transactions (without syncing)."""

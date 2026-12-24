@@ -77,7 +77,7 @@ After each sync, `famzoo-sync.sh` sends a message to the "FamZoo Notification" S
 | Transactions created | `FamZoo Sync: Created N new transactions` |
 | No new transactions | `FamZoo Sync: No new transactions` |
 | No transactions found | `FamZoo Sync: No transactions found` |
-| Error | `FamZoo Sync Error: <error message>` |
+| Error | `FamZoo Sync Error: <sanitized reason or exit status>` |
 
 The Shortcut file (`FamZoo Notification.shortcut`) is checked into the repo. To install on a new Mac: double-click to import into Shortcuts app.
 

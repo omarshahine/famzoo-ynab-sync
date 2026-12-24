@@ -17,6 +17,21 @@ KILL_GRACE_SECONDS = 3
 SHORTCUT_SECONDS = 5
 SHORTCUT = "FamZoo Notification"
 NETWORK_COMMANDS = {"sync", "status", "list-budgets", "list-accounts", "skip", "test-famzoo"}
+CONFIG_NAMES = (
+    r"FAMZOO_(?:FAMILY_NAME|MEMBER_NAME|PASSWORD|ACCOUNT_NAME)|"
+    r"YNAB_(?:API_TOKEN|BUDGET_ID|ACCOUNT_ID)"
+)
+SAFE_ERRORS = re.compile(
+    rf"Missing required environment variables: (?:{CONFIG_NAMES})(?:, (?:{CONFIG_NAMES}))*|"
+    r"Held \d+ ambiguous settled purchases for review"
+    r"(?:; Held \d+ unverified transfer legs for review)?|Held \d+ unverified transfer legs for review|"
+    r"Sync state is bound to a different YNAB destination|"
+    r"(?:Cannot read|Invalid) sync state; restore a valid backup before syncing|"
+    r"Invalid YNAB API token\.|YNAB budget or account not found\.|"
+    r"Failed to connect to YNAB\. Check your API token and budget ID\.|"
+    r"YNAB did not acknowledge every submitted import ID\. The write outcome is unknown\.|"
+    r"Multiple transactions share a YNAB import ID\. Review them before syncing\."
+)
 SAFE_PROGRESS = re.compile(
     r"Loading configuration\.\.\.|Connecting to FamZoo \(\d+ account\(s\)\)\.\.\.|"
     r"Signing in to FamZoo\.\.\.|Downloading FamZoo export \d+ of \d+\.\.\.|"
@@ -26,6 +41,9 @@ SAFE_PROGRESS = re.compile(
     r"No FamZoo account is configured\.|FamZoo refused sign-in\.|A configured FamZoo account matched \d+ accounts \(expected one\)\.|"
     r"FamZoo did not confirm (?:the requested account|both requested dates)\.|"
     r"FamZoo start date is after the end date\.|"
+    r"FamZoo did not confirm the requested export row limit\.|"
+    r"FamZoo CSV reached the export row limit\. Use a shorter date range\.|"
+    r"FamZoo export \d+ returned \d+ transactions\.|Recognized \d+ previously imported settled charges\.|"
     r"FamZoo (?:sign-in page|transactions page|filtered transactions page|spreadsheet download) did not return (?:HTML|CSV)\.|"
     r"FamZoo transactions page is missing its (?:spreadsheet download|account selector)\.|"
     r"Invalid FamZoo CSV (?:row|near row) \d+|"
@@ -106,7 +124,14 @@ def run_cli(command, env, scheduled, seconds=SYNC_SECONDS):
                     if not scheduled:
                         print(line, flush=True)
                     message = re.sub(r"^\[[A-Z]+\] ", "", line)
-                    if not truncated and SAFE_PROGRESS.fullmatch(message):
+                    safe = not truncated and (SAFE_PROGRESS.fullmatch(message) or SAFE_ERRORS.fullmatch(message))
+                    if line.startswith("[ERROR] "):
+                        reason = message if safe else "Error details withheld."
+                        if safe or "error" not in results:
+                            results["error"] = reason
+                        if scheduled:
+                            print(reason, flush=True)
+                    elif safe:
                         if scheduled:
                             print(message, flush=True)
                         for prefix in ("Created", "Linked", "Skipped", "No new", "No transactions"):
@@ -136,7 +161,8 @@ def notify(code, results):
     if code == 124:
         message = "FamZoo Sync Error: Timed out. Check the sync log before retrying."
     elif code:
-        message = f"FamZoo Sync Error: Sync failed with exit code {code}. Check the sync log."
+        reason = results.get("error") or f"Sync failed with exit code {code}."
+        message = f"FamZoo Sync Error: {reason} Check the sync log."
     elif "Created" in results:
         message = "FamZoo Sync: " + ", ".join(
             results[key].removesuffix(" in YNAB") for key in ("Created", "Linked", "Skipped")
@@ -184,6 +210,10 @@ def main(args):
     if scheduled and not helper:
         print("FamZoo Sync Error: with-secrets is unavailable.", flush=True)
         return 1
+    if not scheduled:
+        legacy_key = env.pop("YNAB_API_KEY", None)
+        if legacy_key and not env.get("YNAB_API_TOKEN"):
+            env["YNAB_API_TOKEN"] = legacy_key
     if scheduled or (needs_secrets and helper and not env.get("YNAB_API_TOKEN")):
         env.pop("YNAB_API_KEY", None)
         env.pop("YNAB_API_TOKEN", None)
@@ -199,16 +229,20 @@ def main(args):
         except BlockingIOError:
             print("FamZoo Sync Error: Another wrapper command is running in this state directory.", flush=True)
             return 75
-        signal.signal(signal.SIGTERM, interrupt_job)
+        previous_handler = signal.signal(signal.SIGTERM, interrupt_job)
         try:
             code, results = run_cli(command, env, scheduled)
         except (OSError, subprocess.SubprocessError):
             print("FamZoo Sync Error: Could not start the command or finish process cleanup.", flush=True)
             return 1
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
+        if code < 0:
+            code = 128 - code
         if code and code != 124:
             print(f"FamZoo Sync Error: Command failed (exit {code}).", flush=True)
         notify(code, results)
-        return code if code >= 0 else 128 - code
+        return code
 
 
 if __name__ == "__main__":

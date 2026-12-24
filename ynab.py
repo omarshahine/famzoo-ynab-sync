@@ -222,6 +222,17 @@ class YNABClient:
                 import_id=import_id,
             )
 
+    def unverified_legacy_replays(self, transactions):
+        """A historical alias may have been recorded without creating its own YNAB row."""
+        legacy = [tx for tx in transactions if tx.use_legacy_import_id]
+        if not legacy:
+            return set()
+        earliest = min(tx.date.date() for tx in legacy)
+        rows = self.get_account_transactions(earliest - timedelta(days=MATCH_WINDOW_DAYS))
+        imported = {row.get("import_id") for row in rows if not row.get("deleted")}
+        return {tx.transaction_id for tx in legacy
+                if self.famzoo_to_ynab(tx).import_id not in imported}
+
     def plan_sync(self, famzoo_transactions: list[FamZooTransaction]) -> "SyncPlan":
         """Decide what to create and which transfers YNAB already has (read-only)."""
         if self.transfer_account_id:

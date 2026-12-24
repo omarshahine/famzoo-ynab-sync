@@ -147,20 +147,41 @@ def bind_destination(ctx, budget_id, account_id):
     click.echo("Local sync state is bound to the verified destination.")
 
 
+@cli.command("bind-card-replacement")
+@click.option("--previous-suffix", required=True)
+@click.option("--replacement-suffix", required=True)
+@click.pass_context
+def bind_card_replacement(ctx, previous_suffix, replacement_suffix):
+    """Bind a verified replacement to the former card's local import history."""
+    try:
+        config = Config.from_env(ctx.obj["env_file"])
+        tracker = TransactionTracker()
+        tracker.check_destination(config.ynab_budget_id, config.ynab_account_id)
+        _, labels = fetch_transactions(config, tracker.get_first_sync_date())
+        tracker.bind_replacement_card(previous_suffix, replacement_suffix, labels)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo("Recorded the verified card replacement in local state.")
+
+
 @cli.command()
+@click.option("--include-replays", is_flag=True, help="Include historical replay candidates for review.")
 @click.option("--already-accounted", metavar="TOKEN",
               help="Record a held purchase after verifying it is already accounted for.")
 @click.pass_context
-def reconcile_legacy(ctx, already_accounted):
+def reconcile_legacy(ctx, already_accounted, include_replays):
     """Review unresolved legacy purchases locally without contacting YNAB."""
     try:
         config = Config.from_env(ctx.obj["env_file"])
         tracker = TransactionTracker(read_only=True)
         tracker.check_destination(config.ynab_budget_id, config.ynab_account_id)
         transactions, labels = fetch_transactions(config, tracker.get_first_sync_date())
+        tracker.check_card_sources(labels, transactions)
         tracker.split_new_transactions(transactions)
         held = {hashlib.sha256(tx.transaction_id.encode()).hexdigest()[:24]: tx for tx in transactions
-                if tx.transaction_id in tracker.legacy_identity_holds}
+                if tx.transaction_id in tracker.legacy_identity_holds
+                or (include_replays and tx.use_legacy_import_id
+                    and tx.transaction_id not in tracker.state.resettled_transaction_ids)}
         if already_accounted is not None:
             if already_accounted not in held:
                 raise ValueError("The reconciliation token does not match a current held purchase.")
@@ -226,7 +247,8 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
 
         # Fetch transactions with date filter applied at source
         print_status(f"Connecting to FamZoo ({len(config.famzoo_account_names)} account(s))...", "info")
-        transactions, _ = fetch_transactions(config, since_date, max_pages)
+        transactions, labels = fetch_transactions(config, since_date, max_pages)
+        tracker.check_card_sources(labels, transactions)
         if since_date is not None:
             tracker.set_first_sync_date(since_date)
         if not transactions:
@@ -291,6 +313,13 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
             sys.exit(1)
 
         print_status("Successfully connected to YNAB!", "success")
+        unverified = ynab.unverified_legacy_replays(new_transactions)
+        if unverified:
+            tracker.legacy_identity_holds.update(unverified)
+            to_create = [tx for tx in to_create if tx.transaction_id not in unverified]
+            new_transactions = [tx for tx in new_transactions if tx.transaction_id not in unverified]
+            if not new_transactions:
+                require_no_holds(tracker, transfer_holds)
 
         if dry_run:
             if resettled:
@@ -477,7 +506,8 @@ def skip(ctx):
             print_status(f"Fetching transactions since {since_date.strftime('%Y-%m-%d')}...", "info")
 
         print_status("Connecting to FamZoo...", "info")
-        transactions, _ = fetch_transactions(config, since_date)
+        transactions, labels = fetch_transactions(config, since_date)
+        tracker.check_card_sources(labels, transactions)
 
         if not transactions:
             print_status("No transactions found.", "warning")

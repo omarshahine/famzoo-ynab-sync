@@ -2,8 +2,12 @@ import contextlib
 import io
 import json
 import os
+import pty
+import select
+import subprocess
 import sys
 import stat
+import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -89,6 +93,16 @@ class WrapperMainTests(unittest.TestCase):
         self.assertEqual(os.environ["YNAB_API_TOKEN"], "test-inherited-token")
         self.assertEqual(self.receipt()["trigger"], "scheduled")
         self.assertEqual(self.receipt()["status"], "success")
+
+    def test_unattended_commands_fail_before_running_a_confirmation(self):
+        with patch.object(sys.stdin, "isatty", return_value=False):
+            self.assertEqual(sync_job.main(["reset"]), 2)
+            self.assertEqual(sync_job.main(["skip"]), 2)
+        self.run_cli.assert_not_called()
+        self.assertIn("requires an interactive terminal", self.output.getvalue())
+        self.assertFalse(self.state.exists())
+        self.assertEqual(sync_job.main(["reset", "--yes"]), 0)
+        self.run_cli.assert_called_once()
 
     def test_bind_destination_uses_the_exact_scoped_helper(self):
         os.environ.pop("YNAB_API_KEY")
@@ -225,3 +239,69 @@ class WrapperMainTests(unittest.TestCase):
         self.assertEqual((self.state / "last-run.json").read_bytes(), original)
         self.assertEqual({path.name for path in self.state.iterdir()}, {"last-run.json", "receipt.lock"})
         self.run_cli.assert_called_once()
+
+
+class TerminalConfirmationTests(unittest.TestCase):
+    def test_real_click_prompts_are_visible_before_input_and_require_confirmation(self):
+        script = """
+import sys
+import subprocess
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import patch
+import main
+import sync_job
+from famzoo import FamZooTransaction
+from tracker import TransactionTracker
+
+if sys.argv[1] == "child":
+    tx = FamZooTransaction(datetime(2026, 6, 1), "SYNTHETIC", -2, "", "synthetic-id")
+    config = SimpleNamespace(famzoo_account_names=["example"], ynab_budget_id="test", ynab_account_id="test")
+    if sys.argv[2] == "skip":
+        # The synthetic child keeps bookkeeping in memory until a skip is confirmed.
+        tracker = TransactionTracker()
+        tracker.state.imported_settle_keys = []
+        with patch("main.TransactionTracker", return_value=tracker), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions", return_value=([tx], [])):
+            main.cli(["skip"])
+    main.cli(["reset"])
+
+real_run = subprocess.run
+def run_child(command, **kwargs):
+    return real_run([sys.executable, "-c", sys.argv[2], "child", sys.argv[1]], **kwargs)
+with patch("sync_job.subprocess.run", side_effect=run_child), patch("sync_job.shutil.which", return_value=None), \
+     patch("sync_job.run_cli", side_effect=AssertionError("confirmation must inherit terminal")):
+    sys.exit(sync_job.main([sys.argv[1]]))
+"""
+        root = str(Path(__file__).resolve().parent)
+        for command, prompt, answer in (
+            ("reset", b"Are you sure you want to reset the sync state?", b"n"),
+            ("reset", b"Are you sure you want to reset the sync state?", b"y"),
+            ("skip", b"Mark these 1 transactions as imported", b"n"),
+            ("skip", b"Mark these 1 transactions as imported", b"y"),
+        ):
+            with self.subTest(command=command, answer=answer), TemporaryDirectory() as directory:
+                master, slave = pty.openpty()
+                try:
+                    with subprocess.Popen([sys.executable, "-c", script, command, script], cwd=directory,
+                                          env={"PYTHONPATH": root}, stdin=slave, stdout=slave, stderr=slave) as child:
+                        try:
+                            output = b""
+                            until = time.monotonic() + 5
+                            while b"[y/N]" not in output and child.poll() is None:
+                                if not select.select([master], [], [], max(0, until - time.monotonic()))[0]:
+                                    self.fail(output.decode(errors="replace"))
+                                output += os.read(master, 4096)
+                            self.assertIn(prompt, output)
+                            self.assertIn(b"[y/N]", output)
+                            self.assertFalse((Path(directory) / ".famzoo_sync_state.json").exists())
+                            os.write(master, answer + b"\n")
+                            expected = 1 if command == "reset" and answer == b"n" else 0
+                            self.assertEqual(child.wait(timeout=5), expected)
+                        finally:
+                            if child.poll() is None:
+                                child.kill()
+                finally:
+                    os.close(master)
+                    os.close(slave)
+                self.assertEqual((Path(directory) / ".famzoo_sync_state.json").exists(), answer == b"y")

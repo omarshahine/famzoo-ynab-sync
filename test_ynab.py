@@ -490,7 +490,7 @@ class RequestDeadlineTests(unittest.TestCase):
 
                 def acknowledge(method, endpoint, data=None):
                     if method == "GET":
-                        return {"data": {}}
+                        return {"data": {"transactions": [{"import_id": identity} for identity in remote]}}
                     created, duplicates = [], []
                     for row in data["transactions"]:
                         import_id = row["import_id"]
@@ -606,7 +606,8 @@ class RequestDeadlineTests(unittest.TestCase):
         runner = CliRunner()
         with runner.isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
              patch("main.fetch_transactions") as fetch, patch.object(YNABClient, "_make_request",
-                 side_effect=[{"data": {}}, {"data": {"duplicate_import_ids": [original_id]}}]) as request:
+                 side_effect=[{"data": {}}, {"data": {"transactions": [{"import_id": original_id}]}},
+                              {"data": {"duplicate_import_ids": [original_id]}}]) as request:
             tracker = TransactionTracker()
             tracker.set_first_sync_date(datetime(2024, 1, 1))
             tracker.mark_imported([old])
@@ -626,6 +627,101 @@ class RequestDeadlineTests(unittest.TestCase):
             [row] = request.call_args.args[2]["transactions"]
             self.assertEqual(row["import_id"], original_id)
             self.assertEqual(TransactionTracker().state.replay_transaction_ids, [])
+
+
+    def test_reset_and_force_hold_pre_upgrade_settled_alias_without_exact_ynab_id(self):
+        config = SimpleNamespace(famzoo_account_names=["synthetic-card"], ynab_account_id="synthetic-account",
+                                 ynab_budget_id="synthetic-budget", ynab_api_token="synthetic-token",
+                                 ynab_transfer_account_id=None)
+        pending = fz(20, -5, "SYNTHETIC SHOP SEATTLE USA")
+        alias = fz(20, -5, "SYNTHETIC SHOP SEATTLE WA")
+        client = YNABClient("synthetic-token", "synthetic-budget", "synthetic-account")
+        pending_id = client.famzoo_to_ynab(pending).import_id
+        runner = CliRunner()
+
+        def export_alias(*args):
+            resolved = fz(20, -5, "SYNTHETIC SHOP SEATTLE WA")
+            resolved.identify_source("1111", legacy_card_unique=True)
+            return [resolved], [resolved.account]
+
+        for command in (["sync"], ["sync", "--force"]):
+            with self.subTest(command=command), runner.isolated_filesystem(), \
+                 patch("main.Config.from_env", return_value=config), \
+                 patch("main.fetch_transactions", side_effect=export_alias), \
+                 patch.object(YNABClient, "_make_request", side_effect=[
+                     {"data": {}}, {"data": {"transactions": [{"import_id": pending_id}]}},
+                 ]) as request:
+                tracker = TransactionTracker()
+                tracker.mark_imported([pending])
+                tracker.mark_imported([alias], resettled=True)
+                tracker.state.resettled_transaction_ids = []  # State written before aliases were tracked.
+                tracker.save()
+                if command == ["sync"]:
+                    self.assertEqual(runner.invoke(cli, ["reset", "--yes"]).exit_code, 0)
+                result = runner.invoke(cli, command)
+                self.assertEqual(result.exit_code, 1, result.output)
+                self.assertIn("unverified legacy card identity", result.output)
+                self.assertEqual([call.args[0] for call in request.call_args_list], ["GET", "GET"])
+
+    def test_carried_history_requires_binding_and_keeps_two_distinct_copies_per_card(self):
+        from copy import deepcopy
+
+        config = SimpleNamespace(famzoo_account_names=["synthetic-card"], ynab_account_id="synthetic-account",
+                                 ynab_budget_id="synthetic-budget", ynab_api_token="synthetic-token",
+                                 ynab_transfer_account_id=None)
+        client = YNABClient("synthetic-token", "synthetic-budget", "synthetic-account")
+        remote = set()
+        runner = CliRunner()
+
+        def purchases(suffix):
+            rows = []
+            for day in (20, 21):
+                tx = fz(day, -5, "SYNTHETIC PURCHASE")
+                tx.account = f"Example {suffix}"
+                tx.identify_source(suffix, legacy_card_unique=True)
+                rows.append(tx)
+            return rows
+
+        first, second, replacement = purchases("1111"), purchases("2222"), purchases("3333")
+        original = {client.famzoo_to_ynab(tx).import_id for tx in first + second}
+
+        def respond(method, endpoint, data=None):
+            if method == "GET":
+                return {"data": {}}
+            self.assertEqual(method, "POST")
+            created = []
+            for row in data["transactions"]:
+                self.assertNotIn(row["import_id"], remote)
+                remote.add(row["import_id"])
+                created.append({"import_id": row["import_id"]})
+            return {"data": {"transactions": created}}
+
+        with runner.isolated_filesystem(), patch("main.Config.from_env", return_value=config), \
+             patch("main.fetch_transactions", side_effect=[
+                 (deepcopy(first + second), ["Example 1111", "Example 2222"]),
+                 (deepcopy(replacement + second), ["Example 3333", "Example 2222"]),
+                 (deepcopy(replacement + second), ["Example 3333", "Example 2222"]),
+                 (deepcopy(replacement + second), ["Example 3333", "Example 2222"]),
+             ]), patch.object(YNABClient, "_make_request", side_effect=respond) as request:
+            initial = runner.invoke(cli, ["sync"])
+            self.assertEqual(initial.exit_code, 0, initial.output)
+            self.assertEqual(remote, original)
+            self.assertEqual(len(remote), 4)
+            before = Path(TransactionTracker.DEFAULT_STATE_FILE).read_bytes()
+            blocked = runner.invoke(cli, ["sync"])
+            self.assertEqual(blocked.exit_code, 1, blocked.output)
+            self.assertIn("Verify and bind the replacement", blocked.output)
+            self.assertEqual(Path(TransactionTracker.DEFAULT_STATE_FILE).read_bytes(), before)
+            self.assertEqual(request.call_count, 2)
+
+            bound = runner.invoke(cli, ["bind-card-replacement", "--previous-suffix", "1111",
+                                        "--replacement-suffix", "3333"])
+            self.assertEqual(bound.exit_code, 0, bound.output)
+            retry = runner.invoke(cli, ["sync"])
+            self.assertEqual(retry.exit_code, 0, retry.output)
+            self.assertIn("No new transactions", retry.output)
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(remote, original)
 
 
 if __name__ == "__main__":

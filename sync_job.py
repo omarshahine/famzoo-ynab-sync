@@ -17,7 +17,7 @@ from sync_receipt import prepare_directory, utc_now, write_receipt
 
 SYNC_SECONDS = 300
 KILL_GRACE_SECONDS = 3
-NETWORK_COMMANDS = {"bind-destination", "reconcile-legacy", "sync", "status", "list-budgets", "list-accounts", "skip", "test-famzoo"}
+NETWORK_COMMANDS = {"bind-card-replacement", "bind-destination", "reconcile-legacy", "sync", "status", "list-budgets", "list-accounts", "skip", "test-famzoo"}
 CONFIG_NAMES = (
     r"FAMZOO_(?:FAMILY_NAME|MEMBER_NAME|PASSWORD|ACCOUNT_NAME)|"
     r"YNAB_(?:API_TOKEN|BUDGET_ID|ACCOUNT_ID)"
@@ -40,6 +40,7 @@ SAFE_PROGRESS = re.compile(
     r"FamZoo (?:sign-in page|sign-in|transactions page|filtered transactions page|spreadsheet download) "
     r"(?:timed out|request failed|failed \(HTTP \d+\))\.|"
     r"FamZoo sign-in (?:page is missing its session field|returned an unexpected response|did not return a valid session URL)\.|"
+    r"FamZoo card selection changed\. Verify and bind the replacement before syncing\.|"
     r"A configured FamZoo card does not have a unique four-digit suffix\.|"
     r"No FamZoo account is configured\.|FamZoo refused sign-in\.|A configured FamZoo account matched \d+ accounts \(expected one\)\.|"
     r"FamZoo did not confirm (?:the requested account|both requested dates)\.|"
@@ -204,6 +205,12 @@ def main(args):
     actual_sync = (cli_args[:1] == ["sync"] and "--dry-run" not in cli_args
                    and "--help" not in cli_args)
     needs_secrets = cli_args and cli_args[0] in NETWORK_COMMANDS and "--help" not in cli_args
+    wants_confirmation = ("--help" not in cli_args
+                          and (cli_args[:1] == ["skip"]
+                               or (cli_args[:1] == ["reset"] and "--yes" not in cli_args)))
+    if wants_confirmation and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("FamZoo Sync Error: This confirmation requires an interactive terminal.", flush=True)
+        return 2
     receipt = {"schema_version": 1, "command": "sync", "trigger": "scheduled" if scheduled else "manual",
                "started_at": utc_now().isoformat()}
     directory = path = None
@@ -267,7 +274,11 @@ def main(args):
 
         previous_handler = signal.signal(signal.SIGTERM, interrupt_job)
         try:
-            code, results = run_cli(command, env, scheduled)
+            if wants_confirmation:
+                # Click owns the prompt. The child inherits the terminal while this process holds the lock.
+                code, results = subprocess.run(command, env=env, check=False).returncode, {}
+            else:
+                code, results = run_cli(command, env, scheduled)
         except KeyboardInterrupt:
             code, results = 130, {}
         except (OSError, subprocess.SubprocessError):

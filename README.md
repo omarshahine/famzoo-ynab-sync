@@ -181,6 +181,8 @@ Test FamZoo connection and fetch transactions without syncing.
 ### `reset`
 
 Reset active tracking so the next run replays the saved history window with its original import IDs.
+Use a terminal for the confirmation. An intentional unattended reset requires
+`--yes`. The `skip` confirmation always requires a terminal.
 
 ## Automation
 
@@ -435,9 +437,13 @@ accounted-for settlement aliases remain local bookkeeping.
 
 Card identity comes from the unique four-digit suffix of the card shown in FamZoo.
 The option value is only used to select the card in the current session.
-If the suffix is missing or shared, the sync stops. Verify the physical card
-and update the configured match to a FamZoo card with a unique suffix
-before running again.
+If the suffix is missing or shared, the sync stops. If a newly selected card
+appears while a previously tracked card is absent, the sync also stops before
+writing to YNAB. After comparing the card history in FamZoo and verifying
+that the replacement carries the former card's history, update the configured
+match and run `./famzoo-sync.sh bind-card-replacement --previous-suffix OLD --replacement-suffix NEW`.
+This changes only local identity metadata. A separately selected card gets
+its own import identity when the previously tracked cards remain selected.
 
 To resolve a legacy hold, run `./famzoo-sync.sh reconcile-legacy` on the
 configured Studio checkout after cutover is authorized. Review the rows
@@ -445,7 +451,10 @@ locally against the FamZoo statement and the destination ledger. Once you
 verify a purchase is already accounted for, run
 `./famzoo-sync.sh reconcile-legacy --already-accounted TOKEN` using the
 listed token. This records the decision only in local state. Leave an
-unconfirmed row held until you can reconcile it.
+unconfirmed row held until you can reconcile it. Reset and `sync --force`
+also verify historical legacy import IDs in YNAB before replaying them. Use
+`reconcile-legacy --include-replays` to review those candidates and include
+the same flag when recording a verified already-accounted row.
 
 ## Studio run reporting
 

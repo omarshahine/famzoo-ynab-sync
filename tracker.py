@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from famzoo import FamZooTransaction, card_suffix
+from famzoo import FamZooTransaction, card_identity, card_suffix
 
 
 @dataclass
@@ -33,6 +33,8 @@ class SyncState:
     unresolved_legacy_keys: list[str] = field(default_factory=list)
     resettled_transaction_ids: list[str] = field(default_factory=list)
     replay_transaction_ids: list[str] = field(default_factory=list)
+    card_sources: list[str] = field(default_factory=list)
+    card_replacements: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
@@ -54,6 +56,8 @@ class SyncState:
             unresolved_legacy_keys=data.get("unresolved_legacy_keys", []),
             resettled_transaction_ids=data.get("resettled_transaction_ids", []),
             replay_transaction_ids=data.get("replay_transaction_ids", []),
+            card_sources=data.get("card_sources", []),
+            card_replacements=data.get("card_replacements", {}),
         )
 
     @classmethod
@@ -78,7 +82,7 @@ def legacy_settle_key(transaction: FamZooTransaction) -> str:
     the two looked like different purchases and both were imported.
     """
     description = LOCATION_SUFFIX.sub("", transaction.description.strip().upper())
-    card = card_suffix(transaction.account)
+    card = transaction.legacy_card_suffix or card_suffix(transaction.account)
     return f"{card}|{transaction.date.strftime('%Y-%m-%d')}|{transaction.amount:.2f}|{description}"
 
 
@@ -145,6 +149,51 @@ class TransactionTracker:
     def is_imported(self, transaction: FamZooTransaction) -> bool:
         """Check if a transaction has already been imported."""
         return transaction.transaction_id in self.state.imported_transaction_ids
+
+    def _known_cards(self):
+        sources = set(self.state.card_sources) | set(self.state.legacy_card_owners.values())
+        for identity in self.state.imported_transaction_ids + self.state.replay_transaction_ids:
+            if ":" in identity:
+                sources.add(identity.rsplit(":", 1)[1])
+        for key in self.state.imported_settle_keys or []:
+            suffix = key.partition("|")[0]
+            if re.fullmatch(r"[0-9]{4}", suffix):
+                sources.add(card_identity(suffix))
+        return sources
+
+    def _original_suffix(self, suffix):
+        while suffix in self.state.card_replacements:
+            suffix = self.state.card_replacements[suffix]
+        return suffix
+
+    def check_card_sources(self, labels, transactions):
+        """Keep history on the same canonical card across an explicitly bound replacement."""
+        suffixes = {card_suffix(label) for label in labels if card_suffix(label)}
+        original = {suffix: self._original_suffix(suffix) for suffix in suffixes}
+        selected = {card_identity(suffix) for suffix in original.values()}
+        known = self._known_cards()
+        if len(selected) != len(suffixes) or (selected - known and known - selected):
+            raise ValueError("FamZoo card selection changed. Verify and bind the replacement before syncing.")
+        for tx in transactions:
+            suffix = card_suffix(tx.account)
+            if suffix in original and original[suffix] != suffix:
+                tx.legacy_card_suffix = original[suffix]
+                tx.source_card = card_identity(original[suffix])
+                tx.transaction_id = f"{tx.legacy_transaction_id}:{tx.source_card}"
+        if selected - known:
+            self.state.card_sources = sorted(set(self.state.card_sources) | selected)
+            self.save()
+
+    def bind_replacement_card(self, previous, replacement, labels):
+        selected = {card_suffix(label) for label in labels}
+        if (previous in selected or replacement not in selected or previous == replacement
+                or not re.fullmatch(r"[0-9]{4}", previous)
+                or not re.fullmatch(r"[0-9]{4}", replacement)
+                or card_identity(self._original_suffix(previous)) not in self._known_cards()
+                or card_identity(self._original_suffix(replacement)) in self._known_cards()):
+            raise ValueError("Replacement binding requires a known former card and a newly selected card.")
+        self.state.card_replacements[replacement] = previous
+        self.save()
 
     def _resolve_legacy_sources(self, transactions):
         """Reuse an old import ID only when current rows and stored evidence identify its card."""
@@ -289,8 +338,9 @@ class TransactionTracker:
 
         if resettled:
             previously_resettled = set(self.state.resettled_transaction_ids)
-            self.state.resettled_transaction_ids.extend(tx.transaction_id for tx in new_transactions
-                                                        if tx.transaction_id not in previously_resettled)
+            self.state.resettled_transaction_ids.extend(identity for identity in sorted(
+                {tx.transaction_id for tx in transactions} - previously_resettled
+            ))
 
         # Update last transaction date
         latest = max(transactions, key=lambda tx: tx.date)
@@ -347,6 +397,8 @@ class TransactionTracker:
         self.state.legacy_card_owners = previous.legacy_card_owners
         self.state.unresolved_legacy_keys = previous.unresolved_legacy_keys
         self.state.resettled_transaction_ids = previous.resettled_transaction_ids
+        self.state.card_sources = previous.card_sources
+        self.state.card_replacements = previous.card_replacements
         self.state.imported_settle_keys = previous.imported_settle_keys
         self.state.replay_transaction_ids = list(dict.fromkeys(
             previous.replay_transaction_ids + previous.imported_transaction_ids

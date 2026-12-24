@@ -93,7 +93,7 @@ class HTTPSExportTests(unittest.TestCase):
                                "application/json")
         self.start = datetime(2020, 11, 1)
 
-    def test_one_login_fetches_both_accounts_and_preserves_legacy_ids(self):
+    def test_one_login_fetches_both_accounts_with_distinct_source_ids(self):
         with patch("requests.Session.request", autospec=True,
                    side_effect=[self.login_page, self.signin, page(), page(),
                                 response(CSV, "text/csv"), page("2"), response(CSV, "text/csv")]) as http:
@@ -103,7 +103,8 @@ class HTTPSExportTests(unittest.TestCase):
         legacy_id = FamZooScraper._parse_csv_row(
             {"Transaction Date": "11/20/2020", "Description": "SYNTHETIC MERCHANT", "Amount": "-5"}
         ).transaction_id
-        self.assertEqual([tx.transaction_id for tx in txs], [legacy_id, f"{legacy_id}_2222"])
+        self.assertEqual([tx.legacy_transaction_id for tx in txs], [legacy_id, legacy_id])
+        self.assertNotEqual(txs[0].transaction_id, txs[1].transaction_id)
 
         filters = "P17_ACCOUNTS,P17_START_DATE,P17_END_DATE,P17_ROWS"
         self.assertEqual([call.args[1:] for call in http.call_args_list], [
@@ -172,9 +173,7 @@ class HTTPSExportTests(unittest.TestCase):
                 self.assertEqual(http.call_count, 4)
 
     def test_second_export_failure_never_reaches_ynab_or_writes_state(self):
-        capped_csv = HEADER + ("11/20/2020,SYNTHETIC PENDING,,0\n" * 1000)
-        cases = [(response(capped_csv, "text/csv"), "reached the export row limit"),
-                 (response("<title>Sign In</title>"), "did not return CSV"),
+        cases = [(response("<title>Sign In</title>"), "did not return CSV"),
                  (response("<html>unexpected</html>", "text/csv"), "missing required transaction columns"),
                  (response("Transaction Date,Description,Amount\n", "text/csv"), "missing required transaction columns"),
                  (response(CSV + "bad-date,INVALID,,-2\n", "text/csv"), "Invalid FamZoo CSV row"),
@@ -196,3 +195,43 @@ class HTTPSExportTests(unittest.TestCase):
                 self.assertFalse(Path(".famzoo_sync_state.json").exists())
                 self.assertEqual(http.call_count, 7)
                 ynab.assert_not_called()
+
+
+    def test_saturated_export_splits_into_adjacent_verified_ranges(self):
+        first, last = datetime(2020, 11, 19), datetime(2020, 11, 20)
+        capped = response(HEADER + ("11/19/2020,PENDING,,0\n" * 1000), "text/csv")
+        replies = [page(start="11/19/2020", end="11/20/2020"), capped,
+                   page(start="11/19/2020", end="11/19/2020"),
+                   response(HEADER + "11/19/2020,SYNTHETIC FIRST,,-5\n", "text/csv"),
+                   page(start="11/20/2020", end="11/20/2020"), response(CSV, "text/csv")]
+        with FamZooScraper("test", "test", "stub") as scraper, \
+             patch("requests.Session.request", side_effect=replies) as http:
+            scraper._session_id = "1234567890"
+            txs = scraper.get_transactions(("1", "Test card 1111"), first, last)
+        self.assertEqual([tx.date.day for tx in txs], [19, 20])
+        urls = [call.args[1] for call in http.call_args_list[::2]]
+        self.assertEqual([url.split(":")[-1] for url in urls], [
+            "1,11/19/2020,11/20/2020,1000",
+            "1,11/19/2020,11/19/2020,1000",
+            "1,11/20/2020,11/20/2020,1000",
+        ])
+
+    def test_saturation_fails_closed_when_split_cannot_finish(self):
+        first, last = datetime(2020, 11, 19), datetime(2020, 11, 20)
+        capped = response(HEADER + ("11/19/2020,PENDING,,0\n" * 1000), "text/csv")
+        for budget, second_response, error in [
+            (2, response(CSV, "text/csv"), "request limit reached"),
+            (3, capped, "single FamZoo export day"),
+            (3, response("<html>unexpected</html>"), "did not return CSV"),
+        ]:
+            with self.subTest(error=error), FamZooScraper("test", "test", "stub") as scraper, \
+                 patch("requests.Session.request", side_effect=[
+                     page(start="11/19/2020", end="11/20/2020"), capped,
+                     page(start="11/19/2020", end="11/19/2020"), response(HEADER, "text/csv"),
+                     page(start="11/20/2020", end="11/20/2020"), second_response
+                 ]) as http:
+                scraper._session_id = "1234567890"
+                scraper.MAX_EXPORT_REQUESTS = budget
+                with self.assertRaisesRegex(ValueError, error):
+                    scraper.get_transactions(("1", "Test card 1111"), first, last)
+                self.assertEqual(http.call_count, budget * 2)

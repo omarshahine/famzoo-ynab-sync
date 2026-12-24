@@ -10,13 +10,14 @@ import warnings
 warnings.filterwarnings("ignore", message="urllib3 v2 only supports OpenSSL")
 
 import sys
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import click
 
 from config import Config
-from famzoo import FamZooScraper, FamZooTransaction
+from famzoo import FamZooScraper, FamZooTransaction, card_suffix
 from ynab import YNABClient
 from tracker import TransactionTracker
 from payee import find_internal_transfers, normalize_payee, is_transfer, unverified_transfer_candidates
@@ -48,6 +49,8 @@ def require_no_holds(tracker, transfer_holds=0):
     messages = []
     if tracker.settlement_holds:
         messages.append(f"Held {len(tracker.settlement_holds)} ambiguous settled purchases for review")
+    if tracker.legacy_identity_holds:
+        messages.append(f"Held {len(tracker.legacy_identity_holds)} purchases with unverified legacy card identity")
     if transfer_holds:
         messages.append(f"Held {transfer_holds} unverified transfer legs for review")
     if messages:
@@ -57,23 +60,25 @@ def require_no_holds(tracker, transfer_holds=0):
 def fetch_transactions(config, since_date=None, max_pages=5):
     """Fetch all configured cards before returning any transactions.
 
-    max_pages is retained for CLI callers. The export has its own row limit.
+    max_pages is retained for CLI callers. Saturated exports are split by date.
     """
     names = config.famzoo_account_names
     if not names:
         raise ValueError("No FamZoo account is configured.")
     end_date = datetime.now()
-    merged, seen, labels = [], set(), []
+    merged, labels = [], []
     with FamZooScraper(config.famzoo_family_name, config.famzoo_member_name, config.famzoo_password) as famzoo:
         print_status("Signing in to FamZoo...", "info")
         famzoo.login()
         accounts = famzoo.list_accounts()
+        suffix_counts = Counter(card_suffix(label) for _, label in accounts)
         selected = []
         for name in names:
             matches = [account for account in accounts if name.lower() in account[1].lower()]
             if len(matches) != 1:
                 raise ValueError(f"A configured FamZoo account matched {len(matches)} accounts (expected one).")
-            selected.append(matches[0])
+            if matches[0] not in selected:
+                selected.append(matches[0])
 
         for index, account in enumerate(selected, start=1):
             print_status(f"Downloading FamZoo export {index} of {len(selected)}...", "info")
@@ -81,13 +86,10 @@ def fetch_transactions(config, since_date=None, max_pages=5):
             label = account[1]
             labels.append(label)
             print_status(f"FamZoo export {index} returned {len(txs)} transactions.", "info")
-            last4 = "".join(ch for ch in label if ch.isdigit())[-4:]
+            suffix = card_suffix(label)
             for tx in txs:
-                # Preserve existing IDs when the same purchase appears on two cards.
-                if tx.transaction_id in seen:
-                    tx.transaction_id = f"{tx.transaction_id}_{last4}"
-                seen.add(tx.transaction_id)
-                merged.append(tx)
+                tx.identify_source(account[0], len(suffix) == 4 and suffix_counts[suffix] == 1)
+            merged.extend(txs)
     return merged, labels
 
 
@@ -193,9 +195,6 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
         transactions, _ = fetch_transactions(config, since_date, max_pages)
         if since_date is not None:
             tracker.set_first_sync_date(since_date)
-        possible = unverified_transfer_candidates(transactions) if hold_unverified_transfers else set()
-        internal_ids = set() if hold_unverified_transfers else find_internal_transfers(transactions)
-
         if not transactions:
             print_status("No transactions found in FamZoo.", "warning")
             return
@@ -203,8 +202,9 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
         print_status(f"Found {len(transactions)} transactions in FamZoo", "info")
 
         # Filter out already imported transactions
-        seed_needed = tracker.state.imported_settle_keys is None
-        new_transactions, resettled = tracker.split_new_transactions(transactions, persist_seed=False)
+        new_transactions, resettled = tracker.split_new_transactions(transactions)
+        possible = unverified_transfer_candidates(transactions) if hold_unverified_transfers else set()
+        internal_ids = set() if hold_unverified_transfers else find_internal_transfers(transactions)
         # Include unsettled rewrites in the hold: neither side is safe to mark
         # imported until the opposite card and direction are confirmed.
         transfer_holds = len({tx.transaction_id for tx in (transactions if force else new_transactions + resettled)
@@ -212,8 +212,10 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
         new_transactions = [tx for tx in new_transactions if tx.transaction_id not in possible]
         resettled = [tx for tx in resettled if tx.transaction_id not in possible]
         if force:
-            new_transactions = [tx for tx in transactions
-                                if tx.transaction_id not in tracker.settlement_holds | possible]
+            excluded = (tracker.settlement_holds | tracker.legacy_identity_holds | possible
+                        | set(tracker.state.resettled_transaction_ids)
+                        | {tx.transaction_id for tx in resettled})
+            new_transactions = [tx for tx in transactions if tx.transaction_id not in excluded]
             resettled = []
             print_status("Force mode: replaying transactions outside settlement review", "warning")
 
@@ -222,8 +224,6 @@ def sync(ctx, dry_run, max_pages, force, since, hold_unverified_transfers):
             if resettled:
                 tracker.mark_imported(resettled, resettled=True)
                 print_status(f"Recognized {len(resettled)} previously imported settled charges.", "info")
-            elif seed_needed:
-                tracker.save()
             print_status("No new transactions to sync.", "success")
             return
 
@@ -444,13 +444,13 @@ def skip(ctx):
 
         print_status("Connecting to FamZoo...", "info")
         transactions, _ = fetch_transactions(config, since_date)
-        internal_ids = find_internal_transfers(transactions)
 
         if not transactions:
             print_status("No transactions found.", "warning")
             return
 
         new_transactions = tracker.filter_new_transactions(transactions)
+        internal_ids = find_internal_transfers(transactions)
         require_no_holds(tracker)
 
         if not new_transactions:

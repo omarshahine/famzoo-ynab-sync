@@ -6,12 +6,16 @@ import re
 import hashlib
 import math
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
+
+
+def card_suffix(label: str) -> str:
+    return "".join(ch for ch in label if ch.isdigit())[-4:]
 
 
 @dataclass
@@ -24,6 +28,18 @@ class FamZooTransaction:
     memo: str
     transaction_id: str
     account: str = ""  # FamZoo dropdown label of the card this came from
+
+    source_card: str = ""
+    legacy_transaction_id: str = ""
+    legacy_card_unique: bool = False
+    use_legacy_import_id: bool = False
+
+    def identify_source(self, account_id: str, legacy_card_unique: bool):
+        # Keep the legacy parser identity intact for migration and local export audits.
+        self.source_card = hashlib.sha256(account_id.encode()).hexdigest()[:24]
+        self.legacy_transaction_id = self.transaction_id
+        self.transaction_id = f"{self.legacy_transaction_id}:{self.source_card}"
+        self.legacy_card_unique = legacy_card_unique
 
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
@@ -47,6 +63,10 @@ class FamZooTransaction:
         )
 
 
+class ExportSaturated(ValueError):
+    """The response reached the provider row ceiling."""
+
+
 class FamZooScraper:
     """One authenticated session for the configured cards."""
 
@@ -56,6 +76,7 @@ class FamZooScraper:
     REQUEST_TIMEOUT = (10, 30)  # Connect and read, respectively.
     DATE_FORMAT = "%m/%d/%Y"
     EXPORT_ROW_LIMIT = 1000
+    MAX_EXPORT_REQUESTS = 127
     EXPORT_COLUMNS = {"Transaction Date", "Description", "Memo", "Amount"}
     EXPORT_ACTION = re.compile(r"[?&]widgetAction=(FLOW_EXCEL_OUTPUT_R[A-Za-z0-9_]+_en-us)(?=[&#]|$)")
 
@@ -65,6 +86,7 @@ class FamZooScraper:
         self.password = password
         self._http = requests.Session()
         self._session_id = None
+        self._exports_requested = 0
 
     def _request(self, method, path, stage, **kwargs):
         try:
@@ -158,11 +180,29 @@ class FamZooScraper:
         """Require the portal to echo the selected card and range before exporting."""
         if not self._session_id:
             raise ValueError("FamZoo sign-in is required before requesting transactions.")
-        account_id, label = account
         start = start_date.date() if start_date else date(1900, 1, 1)
         end = end_date.date() if end_date else date.today()
         if start > end:
             raise ValueError("FamZoo start date is after the end date.")
+
+        ranges = [(start, end)]
+        transactions = []
+        while ranges:
+            first, last = ranges.pop()
+            if self._exports_requested >= self.MAX_EXPORT_REQUESTS:
+                raise ValueError("FamZoo export request limit reached before the full history was verified.")
+            self._exports_requested += 1
+            try:
+                transactions.extend(self._export_range(account, first, last))
+            except ExportSaturated:
+                if first == last:
+                    raise ValueError("A single FamZoo export day reached the row limit.") from None
+                middle = first + (last - first) // 2
+                ranges.extend(((middle + timedelta(days=1), last), (first, middle)))
+        return transactions
+
+    def _export_range(self, account, start, end):
+        account_id, label = account
         tx_path = f"f?p=197:17:{self._session_id}"
         filters = (f"P17_ACCOUNTS,P17_START_DATE,P17_END_DATE,P17_ROWS:{quote(account_id, safe='')},"
                    f"{start:{self.DATE_FORMAT}},{end:{self.DATE_FORMAT}},{self.EXPORT_ROW_LIMIT}")
@@ -224,7 +264,7 @@ class FamZooScraper:
                 raise ValueError("FamZoo CSV repeats a column.")
             for count, row in enumerate(reader, start=1):
                 if row_limit is not None and count >= row_limit:
-                    raise ValueError("FamZoo CSV reached the export row limit. Use a shorter date range.")
+                    raise ExportSaturated("FamZoo CSV reached the export row limit.")
                 if None in row or None in row.values():
                     raise ValueError(f"Invalid FamZoo CSV row {reader.line_num}")
                 try:

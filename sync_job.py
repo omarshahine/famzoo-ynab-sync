@@ -23,8 +23,9 @@ CONFIG_NAMES = (
 )
 SAFE_ERRORS = re.compile(
     rf"Missing required environment variables: (?:{CONFIG_NAMES})(?:, (?:{CONFIG_NAMES}))*|"
-    r"Held \d+ ambiguous settled purchases for review"
-    r"(?:; Held \d+ unverified transfer legs for review)?|Held \d+ unverified transfer legs for review|"
+    r"Held \d+ (?:ambiguous settled purchases for review|unverified transfer legs for review|"
+    r"purchases with unverified legacy card identity)"
+    r"(?:; Held \d+ (?:unverified transfer legs for review|purchases with unverified legacy card identity))*|"
     r"Sync state is bound to a different YNAB destination|"
     r"(?:Cannot read|Invalid) sync state; restore a valid backup before syncing|"
     r"Invalid YNAB API token\.|YNAB budget or account not found\.|"
@@ -42,7 +43,8 @@ SAFE_PROGRESS = re.compile(
     r"FamZoo did not confirm (?:the requested account|both requested dates)\.|"
     r"FamZoo start date is after the end date\.|"
     r"FamZoo did not confirm the requested export row limit\.|"
-    r"FamZoo CSV reached the export row limit\. Use a shorter date range\.|"
+    r"FamZoo export request limit reached before the full history was verified\.|"
+    r"A single FamZoo export day reached the row limit\.|"
     r"FamZoo export \d+ returned \d+ transactions\.|Recognized \d+ previously imported settled charges\.|"
     r"FamZoo (?:sign-in page|transactions page|filtered transactions page|spreadsheet download) did not return (?:HTML|CSV)\.|"
     r"FamZoo transactions page is missing its (?:spreadsheet download|account selector)\.|"
@@ -190,7 +192,15 @@ def interrupt_job(_signal, _frame):
     raise KeyboardInterrupt
 
 
+def report_failure(reason, code=1):
+    print(f"FamZoo Sync Error: {reason}", flush=True)
+    notify(code, {"error": reason})
+    return code
+
+
 def main(args):
+    if args == ["--missing-venv"]:
+        return report_failure("Virtual environment not found. Install the project dependencies.")
     scheduled = args[:1] == ["--scheduled"]
     if scheduled:
         args = args[1:]
@@ -208,8 +218,7 @@ def main(args):
     needs_secrets = cli_args and cli_args[0] in NETWORK_COMMANDS and "--help" not in cli_args
     helper = shutil.which("with-secrets")
     if scheduled and not helper:
-        print("FamZoo Sync Error: with-secrets is unavailable.", flush=True)
-        return 1
+        return report_failure("with-secrets is unavailable.")
     if not scheduled:
         legacy_key = env.pop("YNAB_API_KEY", None)
         if legacy_key and not env.get("YNAB_API_TOKEN"):
@@ -223,18 +232,23 @@ def main(args):
                    "famzoo-job", *command]
 
     print(f"FamZoo Sync: {datetime.now():%Y-%m-%d %H:%M:%S}", flush=True)
-    with open(".famzoo-sync.lock", "a") as lock:
+    try:
+        lock = open(".famzoo-sync.lock", "a")
+    except OSError:
+        return report_failure("Could not open the sync lock.")
+    with lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("FamZoo Sync Error: Another wrapper command is running in this state directory.", flush=True)
+            print("FamZoo Sync: Skipped because another wrapper command holds the sync lock.", flush=True)
             return 75
+        except OSError:
+            return report_failure("Could not acquire the sync lock.")
         previous_handler = signal.signal(signal.SIGTERM, interrupt_job)
         try:
             code, results = run_cli(command, env, scheduled)
         except (OSError, subprocess.SubprocessError):
-            print("FamZoo Sync Error: Could not start the command or finish process cleanup.", flush=True)
-            return 1
+            return report_failure("Could not start the command or finish process cleanup.")
         finally:
             signal.signal(signal.SIGTERM, previous_handler)
         if code < 0:

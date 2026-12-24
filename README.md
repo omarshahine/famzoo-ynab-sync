@@ -194,16 +194,19 @@ from the launch agent's `PATH` and requests only `FAMZOO_PASSWORD` and
 the working and log paths. Manual commands can still read credentials from
 their environment.
 
-The sync requests and verifies a 1,000-row export setting. Reaching that limit
-stops the sync because the CSV may be truncated. Scheduled output shows stage
-names, counts, and sanitized errors as they happen. The CLI gets
+The sync requests and verifies a 1,000-row export setting. A saturated response
+is discarded and its inclusive date range is split into two adjacent ranges.
+The sync stops without using partial results if a single day saturates, a range
+cannot be verified, or the request budget is exhausted. Scheduled output shows
+stage names, counts, and sanitized errors as they happen. The CLI gets
 five minutes, followed by a short process cleanup window and a bounded
 notification attempt. A timeout exits nonzero without retrying. If it occurs
 during YNAB writes, reconcile the destination and local state before running
 the job again. For a lost create response, an unchanged transaction from the same
 destination and export is submitted with its original YNAB import ID, so YNAB can
 report it as already imported. Only one wrapper command can run in a state
-directory at a time. For a machine move, stop the old agent and confirm it is idle before
+directory at a time. A competing wrapper exits 75 and logs an intentional skip
+without sending a second notification. For a machine move, stop the old agent and confirm it is idle before
 copying its state and enabling the new agent.
 
 #### Installation
@@ -423,7 +426,12 @@ The tool uses a fixed floor date to ensure consistent transaction fetching and p
 - **--since flag**: Sets a specific floor date (only if not already set)
 - **--force flag**: Ignores the floor date and fetches all transactions
 
-The fixed floor ensures that every sync sees the same set of transactions, preventing duplicates that can occur with sliding date windows.
+The fixed floor ensures that every sync sees the same history, preventing
+duplicates that can occur with sliding date windows. New import IDs include
+the source card identity so identical purchases on separate cards stay
+separate. Verified historical records keep their original IDs. The sync
+holds legacy records whose card ownership is ambiguous and reports the count
+for review. Reset preserves historical identity evidence to prevent duplicates.
 
 ## Notifications
 

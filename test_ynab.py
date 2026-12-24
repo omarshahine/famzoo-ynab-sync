@@ -465,5 +465,101 @@ class RequestDeadlineTests(unittest.TestCase):
             self.assertEqual(len(TransactionTracker().state.imported_settle_keys), 1)
 
 
+    def test_card_scoped_ids_survive_later_arrival_and_legacy_owner_keeps_its_id(self):
+        def purchase(source=None, label="Example Card 1111"):
+            item = fz(20, -5, "SYNTHETIC PURCHASE")
+            item.account = label
+            if source:
+                item.identify_source(source, legacy_card_unique=True)
+            return item
+
+        config = SimpleNamespace(famzoo_account_names=["synthetic-card"], ynab_api_token="synthetic-token",
+                                 ynab_budget_id="synthetic-budget", ynab_account_id="synthetic-account",
+                                 ynab_transfer_account_id=None)
+        client = YNABClient("synthetic-token", "synthetic-budget", "synthetic-account")
+        historical_import_id = client.famzoo_to_ynab(purchase()).import_id
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), CliRunner().isolated_filesystem(), \
+                 patch("main.Config.from_env", return_value=config), \
+                 patch("main.fetch_transactions", side_effect=[
+                     ([purchase("card-a")], []),
+                     ([purchase("card-b", "Example Card 2222"), purchase("card-a", "Renamed 1111")], []),
+                     ([purchase("card-b", "Example Card 2222"), purchase("card-a", "Renamed 1111")], []),
+                 ]), patch.object(YNABClient, "_make_request") as request:
+                remote = {historical_import_id} if legacy else set()
+
+                def acknowledge(method, endpoint, data=None):
+                    if method == "GET":
+                        return {"data": {}}
+                    created, duplicates = [], []
+                    for row in data["transactions"]:
+                        import_id = row["import_id"]
+                        self.assertLessEqual(len(import_id), 36)
+                        if import_id in remote:
+                            duplicates.append(import_id)
+                        else:
+                            remote.add(import_id)
+                            created.append({"import_id": import_id})
+                    return {"data": {"transactions": created, "duplicate_import_ids": duplicates}}
+
+                request.side_effect = acknowledge
+                if legacy:
+                    TransactionTracker().mark_imported([purchase()])
+                runner = CliRunner()
+                for command in (["sync"], ["sync"], ["sync", "--force"]):
+                    result = runner.invoke(cli, command)
+                    self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(len(remote), 2)
+                self.assertEqual(len(TransactionTracker().state.imported_transaction_ids), 2)
+                self.assertEqual(historical_import_id in remote, legacy)
+                if legacy:
+                    tracker = TransactionTracker()
+                    tracker.reset()
+                    owner = purchase("card-a", "Renamed 1111")
+                    newcomer = purchase("card-b", "Example Card 2222")
+                    tracker = TransactionTracker()
+                    self.assertEqual(tracker.split_new_transactions([owner, newcomer]), ([newcomer], []))
+                    self.assertEqual(client.famzoo_to_ynab(owner).import_id, historical_import_id)
+
+    def test_retry_after_failed_legacy_seed_and_settlement_never_creates_old_charge(self):
+        for scoped in (False, True):
+            with self.subTest(scoped=scoped), CliRunner().isolated_filesystem():
+                pending = fz(19, -4, "TEST SHOP SEATTLE USA")
+                after = fz(19, -4, "TEST SHOP SEATTLE WA")
+                unrelated = fz(20, -5, "SYNTHETIC PURCHASE")
+                tracker = TransactionTracker()
+                tracker.set_first_sync_date(datetime(2026, 11, 1))
+                tracker.mark_imported([pending])
+                old_id = pending.transaction_id
+                tracker.state.imported_settle_keys = None
+                tracker.save()
+                if scoped:
+                    for item in (pending, after, unrelated):
+                        item.identify_source("card-a", legacy_card_unique=True)
+                config = SimpleNamespace(famzoo_account_names=["synthetic-card"], ynab_api_token="synthetic-token",
+                                         ynab_budget_id="synthetic-budget", ynab_account_id="synthetic-account",
+                                         ynab_transfer_account_id=None)
+                client = YNABClient("synthetic-token", "synthetic-budget", "synthetic-account")
+                unrelated_id = client.famzoo_to_ynab(unrelated).import_id
+                with patch("main.Config.from_env", return_value=config), \
+                     patch("main.fetch_transactions", side_effect=[([pending, unrelated], []), ([after, unrelated], [])]), \
+                     patch.object(YNABClient, "_make_request", side_effect=[
+                         {"data": {}}, ValueError("YNAB connection failed. The write outcome is unknown."),
+                         {"data": {}}, {"data": {"transactions": [{"import_id": unrelated_id}]}},
+                     ]) as request:
+                    runner = CliRunner()
+                    failure = runner.invoke(cli, ["sync"])
+                    self.assertEqual(failure.exit_code, 1, failure.output)
+                    state = TransactionTracker().state
+                    self.assertEqual(state.imported_transaction_ids, [old_id])
+                    self.assertTrue(state.unresolved_legacy_keys if scoped else state.imported_settle_keys)
+                    retry = runner.invoke(cli, ["sync"])
+                    self.assertEqual(retry.exit_code, int(scoped), retry.output)
+                    if scoped:
+                        self.assertIn("unverified legacy card identity", retry.output)
+                    [row] = request.call_args.args[2]["transactions"]
+                    self.assertEqual(row["import_id"], unrelated_id)
+
+
 if __name__ == "__main__":
     unittest.main()

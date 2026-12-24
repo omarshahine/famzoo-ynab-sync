@@ -113,12 +113,28 @@ class WrapperMainTests(unittest.TestCase):
         self.assertEqual(sync_job.main(["--scheduled", "skip"]), 2)
         self.assertEqual(sync_job.main(["--scheduled", "sync"]), 1)
         self.run_cli.assert_not_called()
+        self.notify.assert_called_once_with(1, {"error": "with-secrets is unavailable."})
+
+    def test_setup_start_and_cleanup_failures_notify_without_raw_details(self):
+        self.assertEqual(sync_job.main(["--missing-venv"]), 1)
+        self.notify.assert_called_with(1, {"error": "Virtual environment not found. Install the project dependencies."})
+        with patch("sync_job.open", side_effect=OSError("private path")):
+            self.assertEqual(sync_job.main(["--scheduled", "sync"]), 1)
+        self.notify.assert_called_with(1, {"error": "Could not open the sync lock."})
+        for failure in (OSError("private process"), sync_job.subprocess.TimeoutExpired(["private"], 1)):
+            with self.subTest(failure=type(failure)):
+                self.run_cli.side_effect = failure
+                self.assertEqual(sync_job.main(["--scheduled", "sync"]), 1)
+                self.notify.assert_called_with(1, {"error": "Could not start the command or finish process cleanup."})
+        self.assertNotIn("private", self.output.getvalue())
 
     def test_lock_contention_exits_75_without_running_cli(self):
         with open(".famzoo-sync.lock", "a") as lock:
             sync_job.fcntl.flock(lock, sync_job.fcntl.LOCK_EX | sync_job.fcntl.LOCK_NB)
             self.assertEqual(sync_job.main(["--scheduled", "sync"]), 75)
         self.run_cli.assert_not_called()
+        self.notify.assert_not_called()
+        self.assertIn("Skipped", self.output.getvalue())
 
     def test_normal_and_signal_exit_codes_are_forwarded(self):
         for child, expected in [(0, 0), (4, 4), (124, 124), (-15, 143)]:

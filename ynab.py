@@ -181,7 +181,10 @@ class YNABClient:
         # Create a unique import_id to prevent duplicates
         # Format: FZYN:date:hash (max 36 chars)
         hash_input = f"{famzoo_tx.date.isoformat()}{famzoo_tx.description}{famzoo_tx.amount}"
-        tx_hash = hashlib.md5(hash_input.encode()).hexdigest()[:16]
+        if famzoo_tx.source_card and not famzoo_tx.use_legacy_import_id:
+            tx_hash = hashlib.sha256(f"{famzoo_tx.source_card}:{hash_input}".encode()).hexdigest()[:22]
+        else:
+            tx_hash = hashlib.md5(hash_input.encode()).hexdigest()[:16]
         import_id = f"{IMPORT_PREFIX}{famzoo_tx.date.strftime('%Y%m%d')}:{tx_hash}"
 
         # Check if this is a transfer
